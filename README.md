@@ -8,10 +8,10 @@
 实测（日本 VPS，IPv6 入口，VLESS+WS，白天高丢包时段）：
 原版 BBRv3 下载 0.65 Mbps → bbrx 60.3 Mbps。
 
-## 一键安装
+## 一键安装（下载脚本并打开交互面板，选 2 安装并重启）
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/emmaforge/bbrx/main/bbrx.sh -o /usr/local/sbin/bbrx.sh && chmod +x /usr/local/sbin/bbrx.sh && sudo /usr/local/sbin/bbrx.sh install --reboot
+wget -q --no-cache -O /usr/local/sbin/bbrx.sh "https://raw.githubusercontent.com/emmaforge/bbrx/main/bbrx.sh?$(date +%s)" && chmod +x /usr/local/sbin/bbrx.sh && ln -sf /usr/local/sbin/bbrx.sh /usr/local/bin/bbrx && bbrx
 ```
 
 ## 交互面板
