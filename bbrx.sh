@@ -119,9 +119,11 @@ cmd_install() {
     echo "$kver" > "$STATE_DIR/kernel"
 
     # build tools: XanMod kernels are clang-built, module must match
-    if ! command -v clang >/dev/null || ! command -v ld.lld >/dev/null; then
-        log "installing clang/lld/llvm"
-        DEBIAN_FRONTEND=noninteractive apt-get install -y clang lld llvm >/dev/null \
+    if ! command -v clang >/dev/null || ! command -v ld.lld >/dev/null \
+        || ! command -v make >/dev/null || ! command -v curl >/dev/null \
+        || ! command -v python3 >/dev/null; then
+        log "installing build toolchain (make/clang/lld/llvm/curl/python3)"
+        DEBIAN_FRONTEND=noninteractive apt-get install -y make clang lld llvm curl python3 libelf-dev >/dev/null \
             || die "toolchain install failed"
     fi
     [ -d "/lib/modules/$kver/build" ] || die "headers missing for $kver"
