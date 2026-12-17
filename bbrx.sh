@@ -84,7 +84,7 @@ grub_set_default() {  # $1 = kernel version string
 # build + install tcp_bbrx.ko for kernel $1 with loss thresh $2%
 build_bbrx_module() {
     local kver=$1 pct=$2
-    mkdir -p "$BUILD_DIR"
+    mkdir -p "$BUILD_DIR" "$STATE_DIR"
     # fetch BBRv3 source matching this kernel's branch (e.g. 6.18)
     local branch; branch=$(echo "$kver" | cut -d. -f1,2)
     log "fetching tcp_bbr.c from XanMod branch $branch"
