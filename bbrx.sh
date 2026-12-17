@@ -221,6 +221,14 @@ net.ipv4.tcp_rmem = 4096 131072 $buf_bytes
 net.ipv4.tcp_wmem = 4096 65536 $buf_bytes
 EOS
 
+    # one-word panel command: bbrx
+    local self; self=$(readlink -f "$0")
+    if [ "$self" != /usr/local/sbin/bbrx.sh ]; then
+        cp "$self" /usr/local/sbin/bbrx.sh && chmod +x /usr/local/sbin/bbrx.sh
+    fi
+    ln -sf /usr/local/sbin/bbrx.sh /usr/local/bin/bbrx
+    log "panel command installed: bbrx"
+
     grub_set_default "$kver"
     log "installed: kernel $kver + bbrx module (loss_thresh ${LOSS_THRESH_PCT}%)"
     if [ "$(uname -r)" = "$kver" ]; then
@@ -248,7 +256,7 @@ cmd_uninstall() {
         [ -e "$d" ] && rm -f "$d" && depmod -a "$(echo "$d" | cut -d/ -f4)"
     done
     systemctl disable muse-bbr-tune >/dev/null 2>&1
-    rm -f /etc/systemd/system/muse-bbr-tune.service "$TUNE_SCRIPT" "$SYSCTL_FILE"
+    rm -f /etc/systemd/system/muse-bbr-tune.service "$TUNE_SCRIPT" "$SYSCTL_FILE" /usr/local/bin/bbrx
     systemctl daemon-reload 2>/dev/null
 
     local stock; stock=$(stock_kernel)
