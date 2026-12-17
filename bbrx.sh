@@ -1,0 +1,333 @@
+#!/bin/bash
+# bbrx.sh - one-command XanMod LTS (BBRv3) kernel + hard-charge bbrx module
+# Adapts to the machine: CPU x86-64 level, distro, MTU, RAM, running kernel.
+# Usage:
+#   sudo ./bbrx.sh install [--reboot]    install latest LTS + build bbrx
+#   sudo ./bbrx.sh uninstall [--reboot]  remove bbrx, back to stock kernel
+#   ./bbrx.sh status                     show current state
+set -u
+
+LOSS_THRESH_PCT="${BBRX_LOSS_THRESH:-60}"   # stock BBRv3: 2%
+STATE_DIR=/var/lib/bbrx
+BUILD_DIR=/root/bbrx-build
+MODULES_LOAD=/etc/modules-load.d/tcp_bbrx.conf
+TUNE_SCRIPT=/usr/local/sbin/muse-bbr-tune.sh
+SYSCTL_FILE=/etc/sysctl.d/99-zz-muse-bbr.conf
+
+log()  { echo "[bbrx] $*"; }
+die()  { echo "[bbrx] ERROR: $*" >&2; exit 1; }
+need_root() { [ "$(id -u)" = 0 ] || die "run as root (sudo)"; }
+
+# ---------- machine detection ----------
+detect_cpu_level() {
+    local flags; flags=$(grep -m1 '^flags' /proc/cpuinfo)
+    grep -qw abm <<<"$flags" && flags="$flags lzcnt"  # AMD names lzcnt as abm
+    local v3="avx avx2 bmi1 bmi2 f16c fma lzcnt movbe xsave"
+    local v2="cx16 lahf_lm popcnt sse4_1 sse4_2 ssse3"
+    local ok=1 f
+    for f in $v3; do grep -qw "$f" <<<"$flags" || ok=0; done
+    if [ $ok = 1 ]; then echo x64v3; return; fi
+    ok=1
+    for f in $v2; do grep -qw "$f" <<<"$flags" || ok=0; done
+    if [ $ok = 1 ]; then echo x64v2; return; fi
+    echo x64v1
+}
+
+detect_distro() {
+    . /etc/os-release 2>/dev/null || die "no /etc/os-release"
+    case "$ID" in
+        debian|ubuntu) echo "$ID $VERSION_CODENAME" ;;
+        *) die "unsupported distro: $ID (need debian/ubuntu)" ;;
+    esac
+}
+
+detect_iface() {
+    ip -o -4 route show default 2>/dev/null | head -1 |
+        awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}'
+}
+
+detect_quantum() {  # fq quantum ~= one packet on this link
+    local iface mtu
+    iface=$(detect_iface); iface=${iface:-eth0}
+    mtu=$(cat "/sys/class/net/$iface/mtu" 2>/dev/null || echo 1500)
+    local q=$((mtu - 200))
+    [ "$q" -lt 576 ] && q=576
+    echo "$q"
+}
+
+detect_buf_mb() {  # socket buffer cap scaled to RAM
+    local mem_kb; mem_kb=$(awk '/MemTotal/{print $2}' /proc/meminfo)
+    if   [ "$mem_kb" -lt 1500000 ]; then echo 16
+    elif [ "$mem_kb" -lt 4000000 ]; then echo 32
+    else echo 64; fi
+}
+
+stock_kernel() {  # newest installed non-xanmod kernel, if any
+    ls /boot/vmlinuz-* 2>/dev/null | sed 's|/boot/vmlinuz-||' |
+        grep -v xanmod | sort -V | tail -1
+}
+
+grub_set_default() {  # $1 = kernel version string
+    local entry="Advanced options for Debian GNU/Linux>Debian GNU/Linux, with Linux $1"
+    if [ -f /etc/default/grub ]; then
+        cp -n /etc/default/grub "$STATE_DIR/grub.default.bak" 2>/dev/null
+        sed -i "s|^GRUB_DEFAULT=.*|GRUB_DEFAULT=\"$entry\"|" /etc/default/grub
+        update-grub >/dev/null 2>&1 || grub-mkconfig -o /boot/grub/grub.cfg >/dev/null 2>&1
+        log "GRUB default -> $1"
+    else
+        log "no /etc/default/grub, set boot default manually to $1"
+    fi
+}
+
+# ---------- install ----------
+cmd_install() {
+    need_root
+    local reboot=0; [ "${1:-}" = "--reboot" ] && reboot=1
+    [ "$(uname -m)" = x86_64 ] || die "only x86_64 supported"
+    local level distro codename
+    level=$(detect_cpu_level)
+    [ "$level" = x64v1 ] && die "CPU below x86-64-v2, XanMod has no build for it"
+    read -r distro codename <<<"$(detect_distro)"
+    local quantum buf_mb
+    quantum=$(detect_quantum); buf_mb=$(detect_buf_mb)
+    log "machine: $distro/$codename cpu=$level fq_quantum=$quantum buf=${buf_mb}MB ram=$(awk '/MemTotal/{printf "%.0fMB",$2/1024}' /proc/meminfo)"
+    mkdir -p "$STATE_DIR" "$BUILD_DIR"
+
+    # XanMod apt repo (only if not already configured)
+    if ! grep -Rqs xanmod /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null; then
+        log "adding XanMod apt repository"
+        apt-get update -qq && apt-get install -y -qq wget gnupg >/dev/null
+        wget -qO - https://dl.xanmod.org/archive.key |
+            gpg --dearmor -o /usr/share/keyrings/xanmod-archive-keyring.gpg
+        echo "deb [signed-by=/usr/share/keyrings/xanmod-archive-keyring.gpg] http://deb.xanmod.org $codename main" \
+            > /etc/apt/sources.list.d/xanmod-release.list
+    fi
+    apt-get update -qq || die "apt update failed"
+
+    local pkg="linux-xanmod-lts-$level"
+    local candidate
+    candidate=$(apt-cache policy "$pkg" | awk '/Candidate:/{print $2}')
+    [ -n "$candidate" ] && [ "$candidate" != "(none)" ] || die "no candidate for $pkg"
+    log "installing $pkg ($candidate)"
+    DEBIAN_FRONTEND=noninteractive apt-get install -y "$pkg" >/dev/null \
+        || die "kernel install failed"
+
+    local kver
+    kver=$(ls /boot/vmlinuz-*xanmod* 2>/dev/null | sed 's|/boot/vmlinuz-||' | sort -V | tail -1)
+    [ -n "$kver" ] || die "xanmod kernel image not found in /boot"
+    log "target kernel: $kver"
+    echo "$kver" > "$STATE_DIR/kernel"
+
+    # build tools: XanMod kernels are clang-built, module must match
+    if ! command -v clang >/dev/null || ! command -v ld.lld >/dev/null; then
+        log "installing clang/lld/llvm"
+        DEBIAN_FRONTEND=noninteractive apt-get install -y clang lld llvm >/dev/null \
+            || die "toolchain install failed"
+    fi
+    [ -d "/lib/modules/$kver/build" ] || die "headers missing for $kver"
+
+    # fetch BBRv3 source matching this kernel's branch (e.g. 6.18)
+    local branch; branch=$(echo "$kver" | cut -d. -f1,2)
+    log "fetching tcp_bbr.c from XanMod branch $branch"
+    cd "$BUILD_DIR" || die "cannot cd $BUILD_DIR"
+    local base="https://gitlab.com/xanmod/linux/-/raw/$branch/net/ipv4"
+    curl -fsSL --max-time 60 -o tcp_bbr.c   "$base/tcp_bbr.c"   || die "download tcp_bbr.c failed"
+    curl -fsSL --max-time 60 -o tcp_dctcp.h "$base/tcp_dctcp.h" || die "download tcp_dctcp.h failed"
+    grep -q 'bbr_loss_thresh' tcp_bbr.c || die "source does not look like BBRv3"
+
+    # patch: raise loss bound, drop headroom, rename to bbrx
+    cp tcp_bbr.c tcp_bbrx.c
+    python3 - "$LOSS_THRESH_PCT" <<'PY' || die "patch failed"
+import re, sys
+pct = sys.argv[1]
+s = open('tcp_bbrx.c').read()
+s, n = re.subn(r'bbr_loss_thresh = BBR_UNIT \* \d+ / 100',
+               f'bbr_loss_thresh = BBR_UNIT * {pct} / 100', s)
+assert n == 1, 'loss_thresh not found'
+s, n = re.subn(r'bbr_inflight_headroom = BBR_UNIT \* \d+ / 100',
+               'bbr_inflight_headroom = 0', s)
+assert n == 1, 'headroom not found'
+s = s.replace('.name\t\t= "bbr",', '.name\t\t= "bbrx",')
+assert '"bbrx"' in s
+s = s.replace('MODULE_DESCRIPTION("TCP BBR (Bottleneck Bandwidth and RTT)");',
+              'MODULE_DESCRIPTION("TCP BBRx (BBRv3 hard-charge, loss bound raised)");')
+# drop BTF kfunc registration: duplicates the builtin bbr registration
+s = re.sub(r'BTF_KFUNCS_START\(tcp_bbr_check_kfunc_ids\).*?tcp_bbr_kfunc_set = \{\n.*?\n\};\n',
+           '', s, flags=re.S)
+s = s.replace('\tret = register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS, &tcp_bbr_kfunc_set);\n'
+              '\tif (ret < 0)\n\t\treturn ret;\n', '')
+open('tcp_bbrx.c', 'w').write(s)
+print('[bbrx] source patched: loss_thresh=%s%% headroom=0 name=bbrx' % pct)
+PY
+
+    echo 'obj-m += tcp_bbrx.o' > Makefile
+    log "compiling tcp_bbrx.ko against $kver"
+    make -C "/lib/modules/$kver/build" M="$PWD" LLVM=1 modules >/dev/null 2>&1 \
+        || { make -C "/lib/modules/$kver/build" M="$PWD" LLVM=1 modules; die "module build failed"; }
+    [ -f tcp_bbrx.ko ] || die "tcp_bbrx.ko not produced"
+
+    mkdir -p "/lib/modules/$kver/extra"
+    cp tcp_bbrx.ko "/lib/modules/$kver/extra/"
+    depmod -a "$kver"
+    echo tcp_bbrx > "$MODULES_LOAD"
+
+    # persistence: boot tune script (fq smoothing sized to this link + bbrx)
+    cat > "$TUNE_SCRIPT" <<EOS
+#!/bin/bash
+# bbrx boot tune (generated by bbrx.sh): load module, select bbrx, smooth fq
+modprobe tcp_bbrx 2>/dev/null
+sysctl -w net.ipv4.tcp_congestion_control=bbrx >/dev/null 2>&1
+IF=\$(ip -o -4 route show default 2>/dev/null | head -1 | awk '{for(i=1;i<NF;i++) if(\$i=="dev"){print \$(i+1); exit}}')
+[ -n "\$IF" ] || IF=eth0
+tc qdisc replace dev \$IF root fq limit 40960 flow_limit 8192 buckets 1024 quantum $quantum initial_quantum $quantum
+GW=\$(ip route show default | awk '{print \$3; exit}')
+[ -n "\$GW" ] && ip route change default via \$GW dev \$IF onlink initcwnd 32 initrwnd 32 rto_min 300ms quickack 1
+GW6=\$(ip -6 route show default | awk '{print \$3; exit}')
+[ -n "\$GW6" ] && ip -6 route change default via \$GW6 dev \$IF metric 1024 onlink initcwnd 32 initrwnd 32 rto_min 300ms quickack 1
+EOS
+    chmod +x "$TUNE_SCRIPT"
+    if [ ! -f /etc/systemd/system/muse-bbr-tune.service ]; then
+        cat > /etc/systemd/system/muse-bbr-tune.service <<'EOS'
+[Unit]
+Description=bbrx boot tune
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/muse-bbr-tune.sh
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target
+EOS
+        systemctl daemon-reload
+    fi
+    systemctl enable muse-bbr-tune >/dev/null 2>&1
+
+    local buf_bytes=$((buf_mb * 1024 * 1024))
+    cat > "$SYSCTL_FILE" <<EOS
+# bbrx tune (generated by bbrx.sh for this machine)
+net.core.default_qdisc = fq
+net.ipv4.tcp_ecn = 0
+net.ipv4.tcp_ecn_fallback = 1
+net.ipv4.tcp_no_metrics_save = 1
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_notsent_lowat = 131072
+net.ipv4.tcp_limit_output_bytes = 131072
+net.ipv4.tcp_reordering = 10
+net.core.rmem_max = $buf_bytes
+net.core.wmem_max = $buf_bytes
+net.ipv4.tcp_rmem = 4096 131072 $buf_bytes
+net.ipv4.tcp_wmem = 4096 65536 $buf_bytes
+EOS
+
+    grub_set_default "$kver"
+    log "installed: kernel $kver + bbrx module (loss_thresh ${LOSS_THRESH_PCT}%)"
+    if [ "$(uname -r)" = "$kver" ]; then
+        modprobe tcp_bbrx 2>/dev/null
+        sysctl -w net.ipv4.tcp_congestion_control=bbrx
+        "$TUNE_SCRIPT"
+        log "already on target kernel, bbrx active now"
+    elif [ $reboot = 1 ]; then
+        log "rebooting into $kver ..."
+        sync; reboot
+    else
+        log "reboot to activate: sudo reboot   (or rerun with --reboot)"
+    fi
+}
+
+# ---------- uninstall ----------
+cmd_uninstall() {
+    need_root
+    local reboot=0; [ "${1:-}" = "--reboot" ] && reboot=1
+    log "removing bbrx module and persistence"
+    sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1
+    rmmod tcp_bbrx 2>/dev/null
+    rm -f "$MODULES_LOAD"
+    for d in /lib/modules/*/extra/tcp_bbrx.ko; do
+        [ -e "$d" ] && rm -f "$d" && depmod -a "$(echo "$d" | cut -d/ -f4)"
+    done
+    systemctl disable muse-bbr-tune >/dev/null 2>&1
+    rm -f /etc/systemd/system/muse-bbr-tune.service "$TUNE_SCRIPT" "$SYSCTL_FILE"
+    systemctl daemon-reload 2>/dev/null
+
+    local stock; stock=$(stock_kernel)
+    if [ -z "$stock" ]; then
+        log "no stock kernel installed; keeping XanMod kernel, bbrx removed only"
+        log "install one first: apt install linux-image-cloud-amd64 (debian) / linux-image-generic (ubuntu)"
+        return
+    fi
+    mkdir -p "$STATE_DIR"
+    grub_set_default "$stock"
+    if uname -r | grep -q xanmod; then
+        log "running XanMod now; reboot into stock $stock, then rerun uninstall to purge XanMod packages"
+        if [ $reboot = 1 ]; then sync; reboot; fi
+        return
+    fi
+    log "purging XanMod kernel packages"
+    DEBIAN_FRONTEND=noninteractive apt-get purge -y 'linux-xanmod*' 'linux-image-*xanmod*' 'linux-headers-*xanmod*' >/dev/null 2>&1
+    apt-get autoremove -y >/dev/null 2>&1
+    update-grub >/dev/null 2>&1
+    log "done: stock kernel $stock, cc=$(sysctl -n net.ipv4.tcp_congestion_control)"
+}
+
+cmd_status() {
+    echo "kernel:    $(uname -r)"
+    echo "cc:        $(sysctl -n net.ipv4.tcp_congestion_control) (available: $(sysctl -n net.ipv4.tcp_available_congestion_control))"
+    echo "cpu level: $(detect_cpu_level)  fq quantum: $(detect_quantum)  buf: $(detect_buf_mb)MB"
+    lsmod | grep -q tcp_bbrx && echo "module:    tcp_bbrx loaded" || echo "module:    tcp_bbrx not loaded"
+    [ -f "$STATE_DIR/kernel" ] && echo "target:    $(cat "$STATE_DIR/kernel")"
+    echo "stock:     $(stock_kernel || echo none)"
+    tc qdisc show dev "$(detect_iface)" 2>/dev/null | head -1
+}
+
+# ---------- interactive panel ----------
+cmd_panel() {
+    local C='\033[36m' G='\033[32m' Y='\033[33m' R='\033[31m' B='\033[1m' N='\033[0m'
+    while true; do
+        clear 2>/dev/null
+        local cc mod
+        cc=$(sysctl -n net.ipv4.tcp_congestion_control)
+        lsmod | grep -q tcp_bbrx && mod="${G}已加载${N}" || mod="${R}未加载${N}"
+        echo -e "${C}╔══════════════════════════════════════════════╗${N}"
+        echo -e "${C}║${N}  ${B}bbrx 面板${N}  XanMod LTS BBRv3 硬冲版          ${C}║${N}"
+        echo -e "${C}╠══════════════════════════════════════════════╣${N}"
+        printf "${C}║${N}  内核: %-38s ${C}║${N}\n" "$(uname -r)"
+        printf "${C}║${N}  算法: %-10s 模块: " "$cc"; echo -e "$mod                    ${C}║${N}"
+        printf "${C}║${N}  机器: cpu=%-6s quantum=%-6s buf=%sMB      ${C}║${N}\n" \
+            "$(detect_cpu_level)" "$(detect_quantum)" "$(detect_buf_mb)"
+        printf "${C}║${N}  原版内核: %-34s ${C}║${N}\n" "$(stock_kernel || echo 无)"
+        echo -e "${C}╠══════════════════════════════════════════════╣${N}"
+        echo -e "${C}║${N}  ${G}1${N}) 安装/更新 LTS 内核 + 编译 bbrx          ${C}║${N}"
+        echo -e "${C}║${N}  ${G}2${N}) 安装并立即重启生效                      ${C}║${N}"
+        echo -e "${C}║${N}  ${Y}3${N}) 卸载 bbrx + 切回原版内核                ${C}║${N}"
+        echo -e "${C}║${N}  ${Y}4${N}) 卸载并立即重启                          ${C}║${N}"
+        echo -e "${C}║${N}  ${G}5${N}) 刷新状态                                ${C}║${N}"
+        echo -e "${C}║${N}  ${G}6${N}) 切换算法 bbr <-> bbrx (临时)            ${C}║${N}"
+        echo -e "${C}║${N}  ${R}0${N}) 退出                                    ${C}║${N}"
+        echo -e "${C}╚══════════════════════════════════════════════╝${N}"
+        local choice
+        read -rp "请选择 [0-6]: " choice || break
+        case "$choice" in
+            1) cmd_install; read -rp "回车继续..." _ ;;
+            2) read -rp "确认安装并重启? [y/N] " a; [ "$a" = y ] && cmd_install --reboot ;;
+            3) read -rp "确认卸载? [y/N] " a; [ "$a" = y ] && cmd_uninstall; read -rp "回车继续..." _ ;;
+            4) read -rp "确认卸载并重启? [y/N] " a; [ "$a" = y ] && cmd_uninstall --reboot ;;
+            5) ;;
+            6) need_root
+               if [ "$cc" = bbrx ]; then sysctl -w net.ipv4.tcp_congestion_control=bbr
+               else modprobe tcp_bbrx 2>/dev/null; sysctl -w net.ipv4.tcp_congestion_control=bbrx; fi
+               read -rp "回车继续..." _ ;;
+            0) break ;;
+            *) echo "无效选择"; sleep 1 ;;
+        esac
+    done
+}
+
+case "${1:-panel}" in
+    install)   shift; cmd_install "${1:-}" ;;
+    uninstall) shift; cmd_uninstall "${1:-}" ;;
+    status)    cmd_status ;;
+    panel)     cmd_panel ;;
+    *) echo "usage: $0 [panel] | install [--reboot] | uninstall [--reboot] | status"; exit 1 ;;
+esac
