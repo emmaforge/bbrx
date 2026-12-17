@@ -6,7 +6,7 @@
 #   sudo ./bbrx.sh uninstall [--reboot]  remove bbrx, back to stock kernel
 #   ./bbrx.sh status                     show current state
 set -u
-BBRX_VERSION="1.5"
+BBRX_VERSION="1.6"
 
 LOSS_THRESH_PCT="${BBRX_LOSS_THRESH:-60}"   # stock BBRv3: 2%
 STATE_DIR=/var/lib/bbrx
@@ -410,10 +410,9 @@ cmd_update() {
     local url="https://raw.githubusercontent.com/emmaforge/bbrx/main/bbrx.sh?$(date +%s)"
     local tmp; tmp=$(mktemp)
     log "downloading latest bbrx.sh"
-    if command -v wget >/dev/null; then
-        wget -q --no-cache -O "$tmp" "$url" || die "download failed"
-    else
-        curl -fsSL "$url" -o "$tmp" || die "download failed"
+    if ! { command -v wget >/dev/null && wget -q --no-cache -O "$tmp" "$url"; } \
+        && ! { command -v curl >/dev/null && curl -fsSL "$url" -o "$tmp"; }; then
+        die "download failed (wget and curl both failed, check network to raw.githubusercontent.com)"
     fi
     grep -q BBRX_VERSION "$tmp" || die "downloaded file looks wrong, keeping old script"
     local newver; newver=$(grep -m1 BBRX_VERSION "$tmp" | cut -d'"' -f2)
