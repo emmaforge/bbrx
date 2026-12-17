@@ -6,7 +6,7 @@
 #   sudo ./bbrx.sh uninstall [--reboot]  remove bbrx, back to stock kernel
 #   ./bbrx.sh status                     show current state
 set -u
-BBRX_VERSION="1.1"
+BBRX_VERSION="1.2"
 
 LOSS_THRESH_PCT="${BBRX_LOSS_THRESH:-60}"   # stock BBRv3: 2%
 STATE_DIR=/var/lib/bbrx
@@ -293,6 +293,26 @@ cmd_status() {
     tc qdisc show dev "$(detect_iface)" 2>/dev/null | head -1
 }
 
+
+# ---------- self update ----------
+cmd_update() {
+    need_root
+    local url="https://raw.githubusercontent.com/emmaforge/bbrx/main/bbrx.sh?$(date +%s)"
+    local tmp; tmp=$(mktemp)
+    log "downloading latest bbrx.sh"
+    if command -v wget >/dev/null; then
+        wget -q --no-cache -O "$tmp" "$url" || die "download failed"
+    else
+        curl -fsSL "$url" -o "$tmp" || die "download failed"
+    fi
+    grep -q BBRX_VERSION "$tmp" || die "downloaded file looks wrong, keeping old script"
+    local newver; newver=$(grep -m1 BBRX_VERSION "$tmp" | cut -d'"' -f2)
+    cp "$tmp" /usr/local/sbin/bbrx.sh && chmod +x /usr/local/sbin/bbrx.sh
+    ln -sf /usr/local/sbin/bbrx.sh /usr/local/bin/bbrx
+    rm -f "$tmp"
+    log "updated: v$BBRX_VERSION -> v$newver"
+}
+
 # ---------- interactive panel ----------
 cmd_panel() {
     local C='\033[36m' G='\033[32m' Y='\033[33m' R='\033[31m' B='\033[1m' N='\033[0m'
@@ -316,10 +336,11 @@ cmd_panel() {
         echo -e "${C}║${N}  ${Y}4${N}) 卸载并立即重启                          ${C}║${N}"
         echo -e "${C}║${N}  ${G}5${N}) 刷新状态                                ${C}║${N}"
         echo -e "${C}║${N}  ${G}6${N}) 切换算法 bbr <-> bbrx (临时)            ${C}║${N}"
+        echo -e "${C}║${N}  ${G}7${N}) 更新脚本到 GitHub 最新版                ${C}║${N}"
         echo -e "${C}║${N}  ${R}0${N}) 退出                                    ${C}║${N}"
         echo -e "${C}╚══════════════════════════════════════════════╝${N}"
         local choice
-        read -rp "请选择 [0-6]: " choice || break
+        read -rp "请选择 [0-7]: " choice || break
         case "$choice" in
             1) cmd_install; read -rp "回车继续..." _ ;;
             2) read -rp "确认安装并重启? [y/N] " a; [ "$a" = y ] && cmd_install --reboot ;;
@@ -330,6 +351,7 @@ cmd_panel() {
                if [ "$cc" = bbrx ]; then sysctl -w net.ipv4.tcp_congestion_control=bbr
                else modprobe tcp_bbrx 2>/dev/null; sysctl -w net.ipv4.tcp_congestion_control=bbrx; fi
                read -rp "回车继续..." _ ;;
+            7) cmd_update; log "reloading panel"; exec /usr/local/sbin/bbrx.sh panel ;;
             0) break ;;
             *) echo "无效选择"; sleep 1 ;;
         esac
@@ -341,5 +363,6 @@ case "${1:-panel}" in
     uninstall) shift; cmd_uninstall "${1:-}" ;;
     status)    cmd_status ;;
     panel)     cmd_panel ;;
-    *) echo "usage: $0 [panel] | install [--reboot] | uninstall [--reboot] | status"; exit 1 ;;
+    update)    cmd_update ;;
+    *) echo "usage: $0 [panel] | install [--reboot] | uninstall [--reboot] | status | update"; exit 1 ;;
 esac
