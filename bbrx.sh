@@ -6,7 +6,7 @@
 #   sudo ./bbrx.sh uninstall [--reboot]  remove bbrx, back to stock kernel
 #   ./bbrx.sh status                     show current state
 set -u
-BBRX_VERSION="1.4"
+BBRX_VERSION="1.5"
 
 LOSS_THRESH_PCT="${BBRX_LOSS_THRESH:-60}"   # stock BBRv3: 2%
 STATE_DIR=/var/lib/bbrx
@@ -68,16 +68,29 @@ stock_kernel() {  # newest installed non-xanmod kernel, if any
         grep -v xanmod | sort -V | tail -1
 }
 
-grub_set_default() {  # $1 = kernel version string
-    local entry="Advanced options for Debian GNU/Linux>Debian GNU/Linux, with Linux $1"
-    if [ -f /etc/default/grub ]; then
-        cp -n /etc/default/grub "$STATE_DIR/grub.default.bak" 2>/dev/null
-        sed -i "s|^GRUB_DEFAULT=.*|GRUB_DEFAULT=\"$entry\"|" /etc/default/grub
-        update-grub >/dev/null 2>&1 || grub-mkconfig -o /boot/grub/grub.cfg >/dev/null 2>&1
-        log "GRUB default -> $1"
-    else
+grub_set_default() {  # $1 = kernel version string; returns 1 if not validated
+    local distro_name="Debian GNU/Linux"
+    [ -f /etc/os-release ] && distro_name=$(. /etc/os-release; echo "${NAME:-Debian GNU/Linux}")
+    local entry="Advanced options for $distro_name>$distro_name, with Linux $1"
+    if [ ! -f /etc/default/grub ]; then
         log "no /etc/default/grub, set boot default manually to $1"
+        return 1
     fi
+    mkdir -p "$STATE_DIR"
+    cp -n /etc/default/grub "$STATE_DIR/grub.default.bak" 2>/dev/null
+    if grep -q '^GRUB_DEFAULT=' /etc/default/grub; then
+        sed -i "s|^GRUB_DEFAULT=.*|GRUB_DEFAULT=\"$entry\"|" /etc/default/grub
+    else
+        echo "GRUB_DEFAULT=\"$entry\"" >> /etc/default/grub
+    fi
+    update-grub >/dev/null 2>&1 || grub-mkconfig -o /boot/grub/grub.cfg >/dev/null 2>&1
+    # validate: generated menu must actually contain this kernel
+    if [ -f /boot/grub/grub.cfg ] && grep -q "with Linux $1" /boot/grub/grub.cfg; then
+        log "GRUB default -> $1 (validated in grub.cfg)"
+        return 0
+    fi
+    log "WARNING: GRUB menu does not contain $1, boot default NOT trusted"
+    return 1
 }
 
 # ---------- install ----------
@@ -146,11 +159,24 @@ cmd_install() {
     mkdir -p "$STATE_DIR" "$BUILD_DIR"
 
     # XanMod apt repo (only if not already configured)
-    if ! grep -Rqs xanmod /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null; then
+    if ! grep -Rqs xanmod /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null \
+        || ! gpg --show-keys /usr/share/keyrings/xanmod-archive-keyring.gpg >/dev/null 2>&1; then
         log "adding XanMod apt repository"
-        apt-get update -qq && apt-get install -y -qq wget gnupg >/dev/null
-        wget -qO - https://dl.xanmod.org/archive.key |
-            gpg --dearmor -o /usr/share/keyrings/xanmod-archive-keyring.gpg
+        apt-get update -qq && apt-get install -y -qq wget curl gnupg >/dev/null
+        local key_ok=0 try
+        for try in 1 2 3; do
+            if curl -fsSL --max-time 30 https://dl.xanmod.org/archive.key -o /tmp/xanmod.key 2>/dev/null \
+                || wget -q -O /tmp/xanmod.key https://dl.xanmod.org/archive.key; then
+                if grep -q 'BEGIN PGP PUBLIC KEY BLOCK' /tmp/xanmod.key \
+                    && gpg --batch --yes --dearmor -o /usr/share/keyrings/xanmod-archive-keyring.gpg /tmp/xanmod.key 2>/dev/null \
+                    && gpg --show-keys /usr/share/keyrings/xanmod-archive-keyring.gpg >/dev/null 2>&1; then
+                    key_ok=1; break
+                fi
+            fi
+            log "XanMod key download failed (try $try/3), retrying"
+            sleep 2
+        done
+        [ $key_ok = 1 ] || die "cannot download XanMod signing key from dl.xanmod.org (network blocked?)"
         echo "deb [signed-by=/usr/share/keyrings/xanmod-archive-keyring.gpg] http://deb.xanmod.org $codename main" \
             > /etc/apt/sources.list.d/xanmod-release.list
     fi
@@ -191,10 +217,24 @@ sysctl -w net.ipv4.tcp_congestion_control=bbrx >/dev/null 2>&1
 IF=\$(ip -o -4 route show default 2>/dev/null | head -1 | awk '{for(i=1;i<NF;i++) if(\$i=="dev"){print \$(i+1); exit}}')
 [ -n "\$IF" ] || IF=eth0
 tc qdisc replace dev \$IF root fq limit 40960 flow_limit 8192 buckets 1024 quantum $quantum initial_quantum $quantum
-GW=\$(ip route show default | awk '{print \$3; exit}')
-[ -n "\$GW" ] && ip route change default via \$GW dev \$IF onlink initcwnd 32 initrwnd 32 rto_min 300ms quickack 1
-GW6=\$(ip -6 route show default | awk '{print \$3; exit}')
-[ -n "\$GW6" ] && ip -6 route change default via \$GW6 dev \$IF metric 1024 onlink initcwnd 32 initrwnd 32 rto_min 300ms quickack 1
+# route tune with safety: keep original flags (onlink only if it was there),
+# verify reachability after change, roll back to original on failure
+tune_route() {
+    local fam=\$1 probe=\$2 orig gw onlink=""
+    orig=\$(ip \$fam route show default 2>/dev/null | head -1)
+    [ -n "\$orig" ] || return 0
+    gw=\$(echo "\$orig" | awk '{for(i=1;i<NF;i++) if(\$i=="via"){print \$(i+1); exit}}')
+    [ -n "\$gw" ] || return 0
+    case "\$orig" in *onlink*) onlink="onlink";; esac
+    if ip \$fam route change default via \$gw dev \$IF \$onlink initcwnd 32 initrwnd 32 rto_min 300ms quickack 1 2>/dev/null; then
+        if ! ip \$fam route get \$probe >/dev/null 2>&1; then
+            ip \$fam route replace \$orig 2>/dev/null
+            logger -t bbrx-tune "route change broke \$fam reachability, rolled back"
+        fi
+    fi
+}
+tune_route "" 1.1.1.1
+tune_route "-6" 2606:4700:4700::1111
 EOS
     chmod +x "$TUNE_SCRIPT"
     if [ ! -f /etc/systemd/system/muse-bbr-tune.service ]; then
@@ -241,13 +281,16 @@ EOS
     ln -sf /usr/local/sbin/bbrx.sh /usr/local/bin/bbrx
     log "panel command installed: bbrx"
 
-    grub_set_default "$kver"
+    local grub_ok=1
+    grub_set_default "$kver" || grub_ok=0
     log "installed: kernel $kver + bbrx module (loss_thresh ${LOSS_THRESH_PCT}%)"
     if [ "$(uname -r)" = "$kver" ]; then
         modprobe tcp_bbrx 2>/dev/null
         sysctl -w net.ipv4.tcp_congestion_control=bbrx
         "$TUNE_SCRIPT"
         log "already on target kernel, bbrx active now"
+    elif [ $reboot = 1 ] && [ $grub_ok = 0 ]; then
+        die "GRUB default not validated, refusing to reboot. Check boot menu manually, then reboot."
     elif [ $reboot = 1 ]; then
         log "rebooting into $kver ..."
         sync; reboot
