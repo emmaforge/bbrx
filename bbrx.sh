@@ -6,7 +6,7 @@
 #   sudo ./bbrx.sh uninstall [--reboot]  remove bbrx, back to stock kernel
 #   ./bbrx.sh status                     show current state
 set -u
-BBRX_VERSION="1.6"
+BBRX_VERSION="1.7"
 
 LOSS_THRESH_PCT="${BBRX_LOSS_THRESH:-60}"   # stock BBRv3: 2%
 STATE_DIR=/var/lib/bbrx
@@ -176,7 +176,35 @@ cmd_install() {
             log "XanMod key download failed (try $try/3), retrying"
             sleep 2
         done
-        [ $key_ok = 1 ] || die "cannot download XanMod signing key from dl.xanmod.org (network blocked?)"
+        if [ $key_ok = 0 ]; then
+            # dl.xanmod.org unreachable on some networks: use embedded public key
+            log "key download blocked, using embedded XanMod public key"
+            base64 -d > /usr/share/keyrings/xanmod-archive-keyring.gpg <<'KEYEOF'
+mQENBFhxW04BCAC61HuxBVf1XJiQjXu/DSAtVcnuK38geDoDjcqFtHskFy32NgJGX118EFNym6no
+F+oibaSftI9yjHthWvMnYZ/+DPwd7YZhbAjBvxMIQCsP6cFVxrgcVV8g+uh4TCfbpalDBFoncRhQ
+CgkmDN9Vd4kIWRh6BHJuzpKB/h2KxUHZVEKgWlK2dR1xUtbrc+kp8gLwPbxTgC3tZ4x2uMMMlnby
+CMSRa5oJ/AvoW4W1XphKL9ivsFHMPSQkUBDvgv2RPw+0XBxPy8SYE0r0onx0ZIpjJRTODt3bSV6/
+0owwlpNogV9bT8HYkl3+w3mTwax6S1akHZuJtLkZS0uUBz1BHt5bABEBAAG0IVhhbk1vZCBLZXJu
+ZWwgPGtlcm5lbEB4YW5tb2Qub3JnPokBNwQTAQgAIQUCWHFbTgIbAwULCQgHAgYVCAkKCwIEFgID
+AQIeAQIXgAAKCRCG99Ce5zTmIwTmB/9/S4rmwU6efDgEaBDwBDbOfLBAP2+kDpabjG4K+V4NSvDq
+lPN49KrI7C21jHghAa2VuTPbSZVQ9ziUd5DjX9OuXov8CYVG+rrlG1UadHS8SBpgw0gNylEvo9/U
+6u0hl8mrbVOlpzu+eE+e4cMTHax2y580fC2xmnM8wKgyRFEyVc6ilWU+UNTAeUFlg0YfU3cV1Ut4
+DzVFfamtNYg0p7Q/9MSyVgFpt5C2U5prk4wi++51OgrtaNhMrUhzYXLINWVF6IrXhQ+mkI/FWXUZ
+0oyVo55v+dQzuds/gos90q+tKyE514pYAmwQSftSjf+RmHOMpPQyMZZKSywrz4vlfveDuQENBFhx
+W04BCACs5bXq73MDb2+AsvNL2XkkbnzmE4K3k0gejB9OxrO+puAZn3wWyYIkb0Op8qVUh+/FIiW/
+uFfmdFD8BypC3YkCNfg6e74f5TT3qQciccpMGy62teo3jfhTT8E1OL1i76ALq7eNbByJKiKLBrTU
+DM6BDIeRZBWXQMase4+aqUAP47Kd/ByPsmCh/pzb6yPdDPKwkspELssdPXYI7enddjQsCPoBko0j
+8CTPgKqMTeCuKMXCtD2gtRBNeoVj4cbjZoZvBh8oJktzbYA8FX8eKdxIXhSP9MoVOPSWhxIQdwzk
+zUPK+0vUV8jANBTnGOkrRJPOHGPJWFWnTUGrzvcwi7czABEBAAGJAR8EGAEIAAkFAlhxW04CGwwA
+CgkQhvfQnuc05iMIswgAmzSpCHFGKdkFLdC673FidJcL8adKFTO5Mpyholc5N8vGROJbpso+Dpss
+F14NKoBfBWqPRgHxYzHakxHiNf0R2+EEwXH3rblzpx3PXzB0OgNeT9T0UStrGgc9nZ8nZVURHZZ2
+z5zakEWS+rB2TiSxz3YArR3wiTHQW49G09uZvfp65Mim2w+eUxbQ689eT0DlDI1d2eDP/j5lrv1e
+lsg3kBE2Awzdvi8DdGUpMFrSsYJwWS85uZrwbeAs/nPO62wNIvAbbRsWnDg3AV3vc02eRvy52tTB
+Y1W/67N02M4AxgPdukDDFZMifwa03yTHD/a57O4dFOnzsEVojBnbzQ7W7w==
+KEYEOF
+            gpg --show-keys /usr/share/keyrings/xanmod-archive-keyring.gpg >/dev/null 2>&1 \
+                || die "embedded XanMod key invalid"
+        fi
         echo "deb [signed-by=/usr/share/keyrings/xanmod-archive-keyring.gpg] http://deb.xanmod.org $codename main" \
             > /etc/apt/sources.list.d/xanmod-release.list
     fi
@@ -408,11 +436,14 @@ cmd_kernel_hook() {
 cmd_update() {
     need_root
     local url="https://raw.githubusercontent.com/emmaforge/bbrx/main/bbrx.sh?$(date +%s)"
+    local url2="https://cdn.jsdelivr.net/gh/emmaforge/bbrx@main/bbrx.sh?$(date +%s)"
     local tmp; tmp=$(mktemp)
     log "downloading latest bbrx.sh"
     if ! { command -v wget >/dev/null && wget -q --no-cache -O "$tmp" "$url"; } \
-        && ! { command -v curl >/dev/null && curl -fsSL "$url" -o "$tmp"; }; then
-        die "download failed (wget and curl both failed, check network to raw.githubusercontent.com)"
+        && ! { command -v curl >/dev/null && curl -fsSL "$url" -o "$tmp"; } \
+        && ! { command -v wget >/dev/null && wget -q --no-cache -O "$tmp" "$url2"; } \
+        && ! { command -v curl >/dev/null && curl -fsSL "$url2" -o "$tmp"; }; then
+        die "download failed (GitHub raw and jsdelivr both unreachable)"
     fi
     grep -q BBRX_VERSION "$tmp" || die "downloaded file looks wrong, keeping old script"
     local newver; newver=$(grep -m1 BBRX_VERSION "$tmp" | cut -d'"' -f2)
