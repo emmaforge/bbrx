@@ -16,8 +16,10 @@ curl -fsSL https://raw.githubusercontent.com/emmaforge/bbrx/main/bbrx.sh -o /usr
 
 ## 交互面板
 
+安装后一键呼出：
+
 ```bash
-sudo bbrx.sh
+bbrx
 ```
 
 面板可安装/卸载/重启/临时切换 bbr 与 bbrx，顶部实时显示内核、算法、模块状态。
