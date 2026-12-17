@@ -6,6 +6,7 @@
 #   sudo ./bbrx.sh uninstall [--reboot]  remove bbrx, back to stock kernel
 #   ./bbrx.sh status                     show current state
 set -u
+BBRX_VERSION="1.1"
 
 LOSS_THRESH_PCT="${BBRX_LOSS_THRESH:-60}"   # stock BBRv3: 2%
 STATE_DIR=/var/lib/bbrx
@@ -282,6 +283,7 @@ cmd_uninstall() {
 }
 
 cmd_status() {
+    echo "bbrx.sh:   v$BBRX_VERSION"
     echo "kernel:    $(uname -r)"
     echo "cc:        $(sysctl -n net.ipv4.tcp_congestion_control) (available: $(sysctl -n net.ipv4.tcp_available_congestion_control))"
     echo "cpu level: $(detect_cpu_level)  fq quantum: $(detect_quantum)  buf: $(detect_buf_mb)MB"
@@ -300,7 +302,7 @@ cmd_panel() {
         cc=$(sysctl -n net.ipv4.tcp_congestion_control)
         lsmod | grep -q tcp_bbrx && mod="${G}已加载${N}" || mod="${R}未加载${N}"
         echo -e "${C}╔══════════════════════════════════════════════╗${N}"
-        echo -e "${C}║${N}  ${B}bbrx 面板${N}  XanMod LTS BBRv3 硬冲版          ${C}║${N}"
+        echo -e "${C}║${N}  ${B}bbrx 面板 v$BBRX_VERSION${N}  XanMod LTS BBRv3 硬冲版          ${C}║${N}"
         echo -e "${C}╠══════════════════════════════════════════════╣${N}"
         printf "${C}║${N}  内核: %-38s ${C}║${N}\n" "$(uname -r)"
         printf "${C}║${N}  算法: %-10s 模块: " "$cc"; echo -e "$mod                    ${C}║${N}"
