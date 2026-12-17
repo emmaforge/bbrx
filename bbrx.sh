@@ -191,7 +191,11 @@ cmd_install() {
         || die "kernel install failed"
 
     local kver
-    kver=$(ls /boot/vmlinuz-*xanmod* 2>/dev/null | sed 's|/boot/vmlinuz-||' | sort -V | tail -1)
+    # pick the LTS kernel just installed, NOT the highest xanmod in /boot
+    # (an EDGE kernel may also be present and sort higher)
+    local cand_base=${candidate%-*}
+    kver=$(ls /boot/vmlinuz-${cand_base%%-xanmod*}-*-xanmod* 2>/dev/null | sed 's|/boot/vmlinuz-||' | sort -V | tail -1)
+    [ -n "$kver" ] || kver=$(ls /boot/vmlinuz-*xanmod* 2>/dev/null | sed 's|/boot/vmlinuz-||' | sort -V | tail -1)
     [ -n "$kver" ] || die "xanmod kernel image not found in /boot"
     log "target kernel: $kver"
     echo "$kver" > "$STATE_DIR/kernel"
