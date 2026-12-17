@@ -6,7 +6,7 @@
 #   sudo ./bbrx.sh uninstall [--reboot]  remove bbrx, back to stock kernel
 #   ./bbrx.sh status                     show current state
 set -u
-BBRX_VERSION="1.2"
+BBRX_VERSION="1.3"
 
 LOSS_THRESH_PCT="${BBRX_LOSS_THRESH:-60}"   # stock BBRv3: 2%
 STATE_DIR=/var/lib/bbrx
@@ -81,6 +81,57 @@ grub_set_default() {  # $1 = kernel version string
 }
 
 # ---------- install ----------
+# build + install tcp_bbrx.ko for kernel $1 with loss thresh $2%
+build_bbrx_module() {
+    local kver=$1 pct=$2
+    mkdir -p "$BUILD_DIR"
+    # fetch BBRv3 source matching this kernel's branch (e.g. 6.18)
+    local branch; branch=$(echo "$kver" | cut -d. -f1,2)
+    log "fetching tcp_bbr.c from XanMod branch $branch"
+    cd "$BUILD_DIR" || die "cannot cd $BUILD_DIR"
+    local base="https://gitlab.com/xanmod/linux/-/raw/$branch/net/ipv4"
+    curl -fsSL --max-time 60 -o tcp_bbr.c   "$base/tcp_bbr.c"   || die "download tcp_bbr.c failed"
+    curl -fsSL --max-time 60 -o tcp_dctcp.h "$base/tcp_dctcp.h" || die "download tcp_dctcp.h failed"
+    grep -q 'bbr_loss_thresh' tcp_bbr.c || die "source does not look like BBRv3"
+
+    # patch: raise loss bound, drop headroom, rename to bbrx
+    cp tcp_bbr.c tcp_bbrx.c
+    python3 - "$pct" <<'PY' || die "patch failed"
+import re, sys
+pct = sys.argv[1]
+s = open('tcp_bbrx.c').read()
+s, n = re.subn(r'bbr_loss_thresh = BBR_UNIT \* \d+ / 100',
+               f'bbr_loss_thresh = BBR_UNIT * {pct} / 100', s)
+assert n == 1, 'loss_thresh not found'
+s, n = re.subn(r'bbr_inflight_headroom = BBR_UNIT \* \d+ / 100',
+               'bbr_inflight_headroom = 0', s)
+assert n == 1, 'headroom not found'
+s = s.replace('.name\t\t= "bbr",', '.name\t\t= "bbrx",')
+assert '"bbrx"' in s
+s = s.replace('MODULE_DESCRIPTION("TCP BBR (Bottleneck Bandwidth and RTT)");',
+              'MODULE_DESCRIPTION("TCP BBRx (BBRv3 hard-charge, loss bound raised)");')
+# drop BTF kfunc registration: duplicates the builtin bbr registration
+s = re.sub(r'BTF_KFUNCS_START\(tcp_bbr_check_kfunc_ids\).*?tcp_bbr_kfunc_set = \{\n.*?\n\};\n',
+           '', s, flags=re.S)
+s = s.replace('\tret = register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS, &tcp_bbr_kfunc_set);\n'
+              '\tif (ret < 0)\n\t\treturn ret;\n', '')
+open('tcp_bbrx.c', 'w').write(s)
+print('[bbrx] source patched: loss_thresh=%s%% headroom=0 name=bbrx' % pct)
+PY
+
+    echo 'obj-m += tcp_bbrx.o' > Makefile
+    log "compiling tcp_bbrx.ko against $kver"
+    make -C "/lib/modules/$kver/build" M="$PWD" LLVM=1 modules >/dev/null 2>&1 \
+        || { make -C "/lib/modules/$kver/build" M="$PWD" LLVM=1 modules; die "module build failed"; }
+    [ -f tcp_bbrx.ko ] || die "tcp_bbrx.ko not produced"
+
+    mkdir -p "/lib/modules/$kver/extra"
+    cp tcp_bbrx.ko "/lib/modules/$kver/extra/"
+    depmod -a "$kver"
+    echo tcp_bbrx > "$MODULES_LOAD"
+    echo "$pct" > "$STATE_DIR/loss_thresh"
+}
+
 cmd_install() {
     need_root
     local reboot=0; [ "${1:-}" = "--reboot" ] && reboot=1
@@ -129,50 +180,7 @@ cmd_install() {
     fi
     [ -d "/lib/modules/$kver/build" ] || die "headers missing for $kver"
 
-    # fetch BBRv3 source matching this kernel's branch (e.g. 6.18)
-    local branch; branch=$(echo "$kver" | cut -d. -f1,2)
-    log "fetching tcp_bbr.c from XanMod branch $branch"
-    cd "$BUILD_DIR" || die "cannot cd $BUILD_DIR"
-    local base="https://gitlab.com/xanmod/linux/-/raw/$branch/net/ipv4"
-    curl -fsSL --max-time 60 -o tcp_bbr.c   "$base/tcp_bbr.c"   || die "download tcp_bbr.c failed"
-    curl -fsSL --max-time 60 -o tcp_dctcp.h "$base/tcp_dctcp.h" || die "download tcp_dctcp.h failed"
-    grep -q 'bbr_loss_thresh' tcp_bbr.c || die "source does not look like BBRv3"
-
-    # patch: raise loss bound, drop headroom, rename to bbrx
-    cp tcp_bbr.c tcp_bbrx.c
-    python3 - "$LOSS_THRESH_PCT" <<'PY' || die "patch failed"
-import re, sys
-pct = sys.argv[1]
-s = open('tcp_bbrx.c').read()
-s, n = re.subn(r'bbr_loss_thresh = BBR_UNIT \* \d+ / 100',
-               f'bbr_loss_thresh = BBR_UNIT * {pct} / 100', s)
-assert n == 1, 'loss_thresh not found'
-s, n = re.subn(r'bbr_inflight_headroom = BBR_UNIT \* \d+ / 100',
-               'bbr_inflight_headroom = 0', s)
-assert n == 1, 'headroom not found'
-s = s.replace('.name\t\t= "bbr",', '.name\t\t= "bbrx",')
-assert '"bbrx"' in s
-s = s.replace('MODULE_DESCRIPTION("TCP BBR (Bottleneck Bandwidth and RTT)");',
-              'MODULE_DESCRIPTION("TCP BBRx (BBRv3 hard-charge, loss bound raised)");')
-# drop BTF kfunc registration: duplicates the builtin bbr registration
-s = re.sub(r'BTF_KFUNCS_START\(tcp_bbr_check_kfunc_ids\).*?tcp_bbr_kfunc_set = \{\n.*?\n\};\n',
-           '', s, flags=re.S)
-s = s.replace('\tret = register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS, &tcp_bbr_kfunc_set);\n'
-              '\tif (ret < 0)\n\t\treturn ret;\n', '')
-open('tcp_bbrx.c', 'w').write(s)
-print('[bbrx] source patched: loss_thresh=%s%% headroom=0 name=bbrx' % pct)
-PY
-
-    echo 'obj-m += tcp_bbrx.o' > Makefile
-    log "compiling tcp_bbrx.ko against $kver"
-    make -C "/lib/modules/$kver/build" M="$PWD" LLVM=1 modules >/dev/null 2>&1 \
-        || { make -C "/lib/modules/$kver/build" M="$PWD" LLVM=1 modules; die "module build failed"; }
-    [ -f tcp_bbrx.ko ] || die "tcp_bbrx.ko not produced"
-
-    mkdir -p "/lib/modules/$kver/extra"
-    cp tcp_bbrx.ko "/lib/modules/$kver/extra/"
-    depmod -a "$kver"
-    echo tcp_bbrx > "$MODULES_LOAD"
+    build_bbrx_module "$kver" "$LOSS_THRESH_PCT"
 
     # persistence: boot tune script (fq smoothing sized to this link + bbrx)
     cat > "$TUNE_SCRIPT" <<EOS
@@ -284,6 +292,7 @@ cmd_uninstall() {
 
 cmd_status() {
     echo "bbrx.sh:   v$BBRX_VERSION"
+    [ -f "$STATE_DIR/loss_thresh" ] && echo "loss_thresh: $(cat "$STATE_DIR/loss_thresh")%"
     echo "kernel:    $(uname -r)"
     echo "cc:        $(sysctl -n net.ipv4.tcp_congestion_control) (available: $(sysctl -n net.ipv4.tcp_available_congestion_control))"
     echo "cpu level: $(detect_cpu_level)  fq quantum: $(detect_quantum)  buf: $(detect_buf_mb)MB"
@@ -293,6 +302,32 @@ cmd_status() {
     tc qdisc show dev "$(detect_iface)" 2>/dev/null | head -1
 }
 
+
+
+# ---------- set loss threshold (rebuild module) ----------
+cmd_thresh() {
+    need_root
+    local cur="(unknown)"; [ -f "$STATE_DIR/loss_thresh" ] && cur=$(cat "$STATE_DIR/loss_thresh")
+    local pct=${1:-}
+    if [ -z "$pct" ]; then
+        echo "当前丢包阈值: ${cur}% (原版 BBRv3 = 2%, bbrx 默认 = 60%)"
+        read -rp "输入新阈值 (2-90 的整数, 回车取消): " pct
+        [ -n "$pct" ] || { log "cancelled"; return; }
+    fi
+    case "$pct" in (*[!0-9]*|'') die "必须是数字";; esac
+    [ "$pct" -ge 2 ] && [ "$pct" -le 90 ] || die "范围 2-90"
+    local kver; kver=$(uname -r)
+    case "$kver" in *xanmod*) ;; *) die "当前不是 XanMod 内核, 先安装再改阈值";; esac
+    [ -d "/lib/modules/$kver/build" ] || die "headers missing for $kver"
+    log "rebuilding bbrx with loss_thresh=${pct}%"
+    build_bbrx_module "$kver" "$pct"
+    # reload module live: switch away, unload, load new, switch back
+    sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null
+    rmmod tcp_bbrx 2>/dev/null
+    modprobe tcp_bbrx || die "modprobe failed"
+    sysctl -w net.ipv4.tcp_congestion_control=bbrx >/dev/null
+    log "done: loss_thresh=${pct}% active now, persists across reboot"
+}
 
 # ---------- self update ----------
 cmd_update() {
@@ -337,10 +372,11 @@ cmd_panel() {
         echo -e "${C}║${N}  ${G}5${N}) 刷新状态                                ${C}║${N}"
         echo -e "${C}║${N}  ${G}6${N}) 切换算法 bbr <-> bbrx (临时)            ${C}║${N}"
         echo -e "${C}║${N}  ${G}7${N}) 更新脚本到 GitHub 最新版                ${C}║${N}"
+        echo -e "${C}║${N}  ${G}8${N}) 修改丢包阈值 (手动填数字)               ${C}║${N}"
         echo -e "${C}║${N}  ${R}0${N}) 退出                                    ${C}║${N}"
         echo -e "${C}╚══════════════════════════════════════════════╝${N}"
         local choice
-        read -rp "请选择 [0-7]: " choice || break
+        read -rp "请选择 [0-8]: " choice || break
         case "$choice" in
             1) cmd_install; read -rp "回车继续..." _ ;;
             2) read -rp "确认安装并重启? [y/N] " a; [ "$a" = y ] && cmd_install --reboot ;;
@@ -351,6 +387,7 @@ cmd_panel() {
                if [ "$cc" = bbrx ]; then sysctl -w net.ipv4.tcp_congestion_control=bbr
                else modprobe tcp_bbrx 2>/dev/null; sysctl -w net.ipv4.tcp_congestion_control=bbrx; fi
                read -rp "回车继续..." _ ;;
+            8) cmd_thresh; read -rp "回车继续..." _ ;;
             7) cmd_update; log "reloading panel"; exec /usr/local/sbin/bbrx.sh panel ;;
             0) break ;;
             *) echo "无效选择"; sleep 1 ;;
@@ -364,5 +401,6 @@ case "${1:-panel}" in
     status)    cmd_status ;;
     panel)     cmd_panel ;;
     update)    cmd_update ;;
-    *) echo "usage: $0 [panel] | install [--reboot] | uninstall [--reboot] | status | update"; exit 1 ;;
+    thresh)    shift; cmd_thresh "${1:-}" ;;
+    *) echo "usage: $0 [panel] | install [--reboot] | uninstall [--reboot] | status | update | thresh [2-90]"; exit 1 ;;
 esac
