@@ -6,7 +6,7 @@
 #   sudo ./bbrx.sh uninstall [--reboot]  remove bbrx, back to stock kernel
 #   ./bbrx.sh status                     show current state
 set -u
-BBRX_VERSION="1.3"
+BBRX_VERSION="1.4"
 
 LOSS_THRESH_PCT="${BBRX_LOSS_THRESH:-60}"   # stock BBRv3: 2%
 STATE_DIR=/var/lib/bbrx
@@ -232,6 +232,7 @@ net.ipv4.tcp_rmem = 4096 131072 $buf_bytes
 net.ipv4.tcp_wmem = 4096 65536 $buf_bytes
 EOS
 
+    ensure_kernel_hook
     # one-word panel command: bbrx
     local self; self=$(readlink -f "$0")
     if [ "$self" != /usr/local/sbin/bbrx.sh ]; then
@@ -267,7 +268,7 @@ cmd_uninstall() {
         [ -e "$d" ] && rm -f "$d" && depmod -a "$(echo "$d" | cut -d/ -f4)"
     done
     systemctl disable muse-bbr-tune >/dev/null 2>&1
-    rm -f /etc/systemd/system/muse-bbr-tune.service "$TUNE_SCRIPT" "$SYSCTL_FILE" /usr/local/bin/bbrx
+    rm -f /etc/systemd/system/muse-bbr-tune.service "$TUNE_SCRIPT" "$SYSCTL_FILE" /usr/local/bin/bbrx /etc/kernel/postinst.d/bbrx
     systemctl daemon-reload 2>/dev/null
 
     local stock; stock=$(stock_kernel)
@@ -319,6 +320,7 @@ cmd_thresh() {
     local kver; kver=$(uname -r)
     case "$kver" in *xanmod*) ;; *) die "当前不是 XanMod 内核, 先安装再改阈值";; esac
     [ -d "/lib/modules/$kver/build" ] || die "headers missing for $kver"
+    ensure_kernel_hook
     log "rebuilding bbrx with loss_thresh=${pct}%"
     build_bbrx_module "$kver" "$pct"
     # reload module live: switch away, unload, load new, switch back
@@ -327,6 +329,32 @@ cmd_thresh() {
     modprobe tcp_bbrx || die "modprobe failed"
     sysctl -w net.ipv4.tcp_congestion_control=bbrx >/dev/null
     log "done: loss_thresh=${pct}% active now, persists across reboot"
+}
+
+
+# ---------- auto-rebuild on kernel upgrade ----------
+# apt runs /etc/kernel/postinst.d/* with $1 = new kernel version.
+# Rebuild bbrx for the new XanMod kernel and point GRUB at it, so an
+# apt upgrade never silently drops back to stock bbr. Never fail apt.
+ensure_kernel_hook() {
+    cat > /etc/kernel/postinst.d/bbrx <<'EOS'
+#!/bin/bash
+[ -x /usr/local/sbin/bbrx.sh ] && /usr/local/sbin/bbrx.sh kernel-hook "$1" >>/var/log/bbrx-hook.log 2>&1
+exit 0
+EOS
+    chmod +x /etc/kernel/postinst.d/bbrx
+}
+
+cmd_kernel_hook() {
+    local kver=${1:-}
+    case "$kver" in *xanmod*) ;; *) return 0;; esac
+    [ -d "/lib/modules/$kver/build" ] || { log "hook: headers missing for $kver, skip"; return 0; }
+    local pct=60; [ -f "$STATE_DIR/loss_thresh" ] && pct=$(cat "$STATE_DIR/loss_thresh")
+    log "hook: rebuilding bbrx for new kernel $kver (loss_thresh=${pct}%)"
+    build_bbrx_module "$kver" "$pct" || { log "hook: build failed for $kver"; return 0; }
+    echo "$kver" > "$STATE_DIR/kernel"
+    grub_set_default "$kver"
+    log "hook: bbrx ready for $kver, GRUB default updated"
 }
 
 # ---------- self update ----------
@@ -345,6 +373,7 @@ cmd_update() {
     cp "$tmp" /usr/local/sbin/bbrx.sh && chmod +x /usr/local/sbin/bbrx.sh
     ln -sf /usr/local/sbin/bbrx.sh /usr/local/bin/bbrx
     rm -f "$tmp"
+    ensure_kernel_hook
     log "updated: v$BBRX_VERSION -> v$newver"
 }
 
@@ -402,5 +431,6 @@ case "${1:-panel}" in
     panel)     cmd_panel ;;
     update)    cmd_update ;;
     thresh)    shift; cmd_thresh "${1:-}" ;;
+    kernel-hook) shift; cmd_kernel_hook "${1:-}" ;;
     *) echo "usage: $0 [panel] | install [--reboot] | uninstall [--reboot] | status | update | thresh [2-90]"; exit 1 ;;
 esac
