@@ -6,7 +6,7 @@
 #   sudo ./bbrx.sh uninstall [--reboot]  remove bbrx, back to stock kernel
 #   ./bbrx.sh status                     show current state
 set -u
-BBRX_VERSION="1.9"
+BBRX_VERSION="1.10"
 
 LOSS_THRESH_PCT="${BBRX_LOSS_THRESH:-60}"   # stock BBRv3: 2%
 STATE_DIR=/var/lib/bbrx
@@ -485,23 +485,35 @@ cmd_kernel_hook() {
 # ---------- self update ----------
 cmd_update() {
     need_root
-    local url="https://raw.githubusercontent.com/emmaforge/bbrx/main/bbrx.sh?$(date +%s)"
-    local url2="https://cdn.jsdelivr.net/gh/emmaforge/bbrx@main/bbrx.sh?$(date +%s)"
-    local tmp; tmp=$(mktemp)
-    log "downloading latest bbrx.sh"
-    if ! { command -v wget >/dev/null && wget -q --no-cache -O "$tmp" "$url"; } \
-        && ! { command -v curl >/dev/null && curl -fsSL "$url" -o "$tmp"; } \
-        && ! { command -v wget >/dev/null && wget -q --no-cache -O "$tmp" "$url2"; } \
-        && ! { command -v curl >/dev/null && curl -fsSL "$url2" -o "$tmp"; }; then
-        die "download failed (GitHub raw and jsdelivr both unreachable)"
-    fi
-    grep -q BBRX_VERSION "$tmp" || die "downloaded file looks wrong, keeping old script"
-    local newver; newver=$(grep -m1 BBRX_VERSION "$tmp" | cut -d'"' -f2)
-    cp "$tmp" /usr/local/sbin/bbrx.sh && chmod +x /usr/local/sbin/bbrx.sh
-    ln -sf /usr/local/sbin/bbrx.sh /usr/local/bin/bbrx
+    local ts; ts=$(date +%s)
+    local urls="https://raw.githubusercontent.com/emmaforge/bbrx/main/bbrx.sh?$ts https://cdn.jsdelivr.net/gh/emmaforge/bbrx@main/bbrx.sh?$ts"
+    local tmp best="" bestver="" url ver
+    tmp=$(mktemp)
+    log "downloading latest bbrx.sh (current v$BBRX_VERSION)"
+    # try every channel: a cached stale copy must not win just by succeeding
+    for url in $urls; do
+        if { command -v wget >/dev/null && wget -q --no-cache -O "$tmp" "$url"; } \
+            || { command -v curl >/dev/null && curl -fsSL -H 'Cache-Control: no-cache' "$url" -o "$tmp"; }; then
+            ver=$(grep -m1 BBRX_VERSION "$tmp" 2>/dev/null | cut -d'"' -f2)
+            [ -n "$ver" ] || continue
+            log "channel $(echo "$url" | cut -d/ -f3): v$ver"
+            if [ -z "$bestver" ] || [ "$(printf '%s\n%s\n' "$bestver" "$ver" | sort -V | tail -1)" = "$ver" ]; then
+                bestver=$ver; cp "$tmp" "$tmp.best"
+            fi
+        fi
+    done
     rm -f "$tmp"
+    [ -n "$bestver" ] || die "download failed (GitHub raw and jsdelivr both unreachable)"
+    if [ "$bestver" = "$BBRX_VERSION" ]; then
+        rm -f "$tmp.best"
+        log "already latest: v$BBRX_VERSION (both channels agree)"
+        return 0
+    fi
+    cp "$tmp.best" /usr/local/sbin/bbrx.sh && chmod +x /usr/local/sbin/bbrx.sh
+    ln -sf /usr/local/sbin/bbrx.sh /usr/local/bin/bbrx
+    rm -f "$tmp.best"
     ensure_kernel_hook
-    log "updated: v$BBRX_VERSION -> v$newver"
+    log "updated: v$BBRX_VERSION -> v$bestver"
 }
 
 # ---------- interactive panel ----------
