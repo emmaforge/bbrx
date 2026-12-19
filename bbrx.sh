@@ -6,7 +6,7 @@
 #   sudo ./bbrx.sh uninstall [--reboot]  remove bbrx, back to stock kernel
 #   ./bbrx.sh status                     show current state
 set -u
-BBRX_VERSION="1.8"
+BBRX_VERSION="1.9"
 
 LOSS_THRESH_PCT="${BBRX_LOSS_THRESH:-60}"   # stock BBRv3: 2%
 STATE_DIR=/var/lib/bbrx
@@ -519,6 +519,8 @@ cmd_panel() {
         printf "${C}║${N}  算法: %-10s 模块: " "$cc"; echo -e "$mod                    ${C}║${N}"
         printf "${C}║${N}  机器: cpu=%-6s quantum=%-6s buf=%sMB      ${C}║${N}\n" \
             "$(detect_cpu_level)" "$(detect_quantum)" "$(detect_buf_mb)"
+        local thresh_cur="未知"; [ -f "$STATE_DIR/loss_thresh" ] && thresh_cur="$(cat "$STATE_DIR/loss_thresh")%"
+        printf "${C}║${N}  丢包阈值: %-34s ${C}║${N}\n" "$thresh_cur"
         printf "${C}║${N}  原版内核: %-34s ${C}║${N}\n" "$(stock_kernel || echo 无)"
         echo -e "${C}╠══════════════════════════════════════════════╣${N}"
         echo -e "${C}║${N}  ${G}1${N}) 安装/更新 LTS 内核 + 编译 bbrx          ${C}║${N}"
