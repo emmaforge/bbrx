@@ -6,7 +6,7 @@
 #   sudo ./bbrx.sh uninstall [--reboot]  remove bbrx, back to stock kernel
 #   ./bbrx.sh status                     show current state
 set -u
-BBRX_VERSION="1.10"
+BBRX_VERSION="1.11"
 
 LOSS_THRESH_PCT="${BBRX_LOSS_THRESH:-60}"   # stock BBRv3: 2%
 STATE_DIR=/var/lib/bbrx
@@ -275,14 +275,7 @@ KEYEOF
     log "target kernel: $kver"
     echo "$kver" > "$STATE_DIR/kernel"
 
-    # build tools: XanMod kernels are clang-built, module must match
-    if ! command -v clang >/dev/null || ! command -v ld.lld >/dev/null \
-        || ! command -v make >/dev/null || ! command -v curl >/dev/null \
-        || ! command -v python3 >/dev/null; then
-        log "installing build toolchain (make/clang/lld/llvm/curl/python3)"
-        DEBIAN_FRONTEND=noninteractive apt-get install -y make clang lld llvm curl python3 libelf-dev >/dev/null \
-            || die "toolchain install failed"
-    fi
+    ensure_toolchain
     [ -d "/lib/modules/$kver/build" ] || die "headers missing for $kver"
 
     build_bbrx_module "$kver" "$LOSS_THRESH_PCT"
@@ -366,6 +359,7 @@ EOS
     local grub_ok=1
     grub_set_default "$kver" || grub_ok=0
     log "installed: kernel $kver + bbrx module (loss_thresh ${LOSS_THRESH_PCT}%)"
+    slim_cleanup "$kver"
     if [ "$(uname -r)" = "$kver" ]; then
         modprobe tcp_bbrx 2>/dev/null
         sysctl -w net.ipv4.tcp_congestion_control=bbrx
@@ -430,6 +424,54 @@ cmd_status() {
 
 
 
+
+# ---------- slim: keep install footprint small ----------
+# Toolchain (clang/lld/llvm ~600MB) is only needed to compile the module.
+# If WE installed it, remove it after building; thresh/hook reinstall on
+# demand. A pre-existing toolchain is never touched.
+ensure_toolchain() {
+    if command -v clang >/dev/null && command -v ld.lld >/dev/null \
+        && command -v make >/dev/null && command -v curl >/dev/null \
+        && command -v python3 >/dev/null; then return 0; fi
+    log "installing build toolchain (make/clang/lld/llvm/curl/python3)"
+    mkdir -p "$STATE_DIR"
+    DEBIAN_FRONTEND=noninteractive apt-get install -y make clang lld llvm curl python3 libelf-dev >/dev/null \
+        || die "toolchain install failed"
+    touch "$STATE_DIR/toolchain_installed_by_bbrx"
+}
+
+slim_cleanup() {  # <keep_kver> : apt cache, journal cap, old xanmod, toolchain
+    local keep=${1:-$(uname -r)} running; running=$(uname -r)
+    apt-get clean 2>/dev/null
+    mkdir -p /etc/systemd/journald.conf.d
+    printf '[Journal]\nSystemMaxUse=200M\n' > /etc/systemd/journald.conf.d/bbrx.conf
+    journalctl --vacuum-size=200M >/dev/null 2>&1
+    local p v
+    for p in $(dpkg-query -W -f='${Package}\n' 'linux-image-*xanmod*' 'linux-headers-*xanmod*' 2>/dev/null); do
+        v=${p#linux-image-}; v=${v#linux-headers-}
+        [ "$v" = "$keep" ] || [ "$v" = "$running" ] && continue
+        log "slim: removing old kernel package $p"
+        DEBIAN_FRONTEND=noninteractive apt-get purge -y "$p" >/dev/null 2>&1
+        rm -rf "/lib/modules/$v" 2>/dev/null
+    done
+    if [ -f "$STATE_DIR/toolchain_installed_by_bbrx" ]; then
+        log "slim: removing build toolchain (reinstalled on demand)"
+        DEBIAN_FRONTEND=noninteractive apt-get purge -y clang lld llvm libelf-dev >/dev/null 2>&1
+        DEBIAN_FRONTEND=noninteractive apt-get autoremove -y >/dev/null 2>&1
+        rm -f "$STATE_DIR/toolchain_installed_by_bbrx"
+        apt-get clean 2>/dev/null
+    fi
+    log "slim: done, disk: $(df -h / | awk 'NR==2{print $3" used, "$4" free ("$5")"}')"
+}
+
+cmd_slim() {
+    need_root
+    local keep; keep=$(cat "$STATE_DIR/kernel" 2>/dev/null || uname -r)
+    # explicit slim: also drop toolchain left by pre-v1.11 installs
+    mkdir -p "$STATE_DIR"; touch "$STATE_DIR/toolchain_installed_by_bbrx"
+    slim_cleanup "$keep"
+}
+
 # ---------- set loss threshold (rebuild module) ----------
 cmd_thresh() {
     need_root
@@ -446,6 +488,7 @@ cmd_thresh() {
     case "$kver" in *xanmod*) ;; *) die "当前不是 XanMod 内核, 先安装再改阈值";; esac
     [ -d "/lib/modules/$kver/build" ] || die "headers missing for $kver"
     ensure_kernel_hook
+    ensure_toolchain
     log "rebuilding bbrx with loss_thresh=${pct}%"
     build_bbrx_module "$kver" "$pct"
     # reload module live: switch away, unload, load new, switch back
@@ -453,6 +496,7 @@ cmd_thresh() {
     rmmod tcp_bbrx 2>/dev/null
     modprobe tcp_bbrx || die "modprobe failed"
     sysctl -w net.ipv4.tcp_congestion_control=bbrx >/dev/null
+    slim_cleanup "$kver"
     log "done: loss_thresh=${pct}% active now, persists across reboot"
 }
 
@@ -476,6 +520,7 @@ cmd_kernel_hook() {
     [ -d "/lib/modules/$kver/build" ] || { log "hook: headers missing for $kver, skip"; return 0; }
     local pct=60; [ -f "$STATE_DIR/loss_thresh" ] && pct=$(cat "$STATE_DIR/loss_thresh")
     log "hook: rebuilding bbrx for new kernel $kver (loss_thresh=${pct}%)"
+    ensure_toolchain || { log "hook: toolchain install failed, skip"; return 0; }
     build_bbrx_module "$kver" "$pct" || { log "hook: build failed for $kver"; return 0; }
     echo "$kver" > "$STATE_DIR/kernel"
     grub_set_default "$kver"
@@ -543,10 +588,11 @@ cmd_panel() {
         echo -e "${C}║${N}  ${G}6${N}) 切换算法 bbr <-> bbrx (临时)            ${C}║${N}"
         echo -e "${C}║${N}  ${G}7${N}) 更新脚本到 GitHub 最新版                ${C}║${N}"
         echo -e "${C}║${N}  ${G}8${N}) 修改丢包阈值 (手动填数字)               ${C}║${N}"
+        echo -e "${C}║${N}  ${G}9${N}) 瘦身清理 (缓存/日志/旧内核/工具链)     ${C}║${N}"
         echo -e "${C}║${N}  ${R}0${N}) 退出                                    ${C}║${N}"
         echo -e "${C}╚══════════════════════════════════════════════╝${N}"
         local choice
-        read -rp "请选择 [0-8]: " choice || break
+        read -rp "请选择 [0-9]: " choice || break
         case "$choice" in
             1) cmd_install; read -rp "回车继续..." _ ;;
             2) read -rp "确认安装并重启? [y/N] " a; [ "$a" = y ] && cmd_install --reboot ;;
@@ -558,6 +604,7 @@ cmd_panel() {
                else modprobe tcp_bbrx 2>/dev/null; sysctl -w net.ipv4.tcp_congestion_control=bbrx; fi
                read -rp "回车继续..." _ ;;
             8) cmd_thresh; read -rp "回车继续..." _ ;;
+            9) cmd_slim; read -rp "回车继续..." _ ;;
             7) cmd_update; log "reloading panel"; exec /usr/local/sbin/bbrx.sh panel ;;
             0) break ;;
             *) echo "无效选择"; sleep 1 ;;
@@ -572,6 +619,7 @@ case "${1:-panel}" in
     panel)     cmd_panel ;;
     update)    cmd_update ;;
     thresh)    shift; cmd_thresh "${1:-}" ;;
+    slim)      cmd_slim ;;
     kernel-hook) shift; cmd_kernel_hook "${1:-}" ;;
-    *) echo "usage: $0 [panel] | install [--reboot] | uninstall [--reboot] | status | update | thresh [2-90]"; exit 1 ;;
+    *) echo "usage: $0 [panel] | install [--reboot] | uninstall [--reboot] | status | update | thresh [2-90] | slim"; exit 1 ;;
 esac
