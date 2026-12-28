@@ -6,10 +6,14 @@
 #   sudo ./bbrx.sh uninstall [--reboot]  remove bbrx, back to stock kernel
 #   ./bbrx.sh status                     show current state
 set -u
-BBRX_VERSION="1.11"
+BBRX_VERSION="1.12"
 
-LOSS_THRESH_PCT="${BBRX_LOSS_THRESH:-60}"   # stock BBRv3: 2%
 STATE_DIR=/var/lib/bbrx
+# env > saved state > default 60 (reinstall must not clobber a set threshold)
+LOSS_THRESH_PCT="${BBRX_LOSS_THRESH:-}"
+[ -n "$LOSS_THRESH_PCT" ] || LOSS_THRESH_PCT=$(cat "$STATE_DIR/loss_thresh" 2>/dev/null || echo 60)
+case "$LOSS_THRESH_PCT" in *[!0-9]*|'') LOSS_THRESH_PCT=60;; esac
+[ "$LOSS_THRESH_PCT" -ge 2 ] && [ "$LOSS_THRESH_PCT" -le 90 ] || LOSS_THRESH_PCT=60
 BUILD_DIR=/root/bbrx-build
 MODULES_LOAD=/etc/modules-load.d/tcp_bbrx.conf
 TUNE_SCRIPT=/usr/local/sbin/muse-bbr-tune.sh
@@ -161,6 +165,16 @@ s = s.replace('.name\t\t= "bbr",', '.name\t\t= "bbrx",')
 assert '"bbrx"' in s
 s = s.replace('MODULE_DESCRIPTION("TCP BBR (Bottleneck Bandwidth and RTT)");',
               'MODULE_DESCRIPTION("TCP BBRx (BBRv3 hard-charge, loss bound raised)");')
+# runtime tunables: /sys/module/tcp_bbrx/parameters/ (unit: 256 = 1.0)
+def tunable(pattern, repl):
+    global s
+    s, n = re.subn(pattern, repl, s, flags=re.S)
+    assert n == 1, 'tunable not found: ' + pattern
+for name in ('loss_thresh', 'beta'):
+    tunable(rf'static const u32 bbr_{name} = ([^;]+);',
+            rf'static u32 bbr_{name} = \1;\nmodule_param_named({name}, bbr_{name}, uint, 0644);')
+tunable(r'static const int bbr_pacing_gain\[\] = \{(.*?)\};',
+        r'static int bbr_pacing_gain[] = {\1};\nmodule_param_array_named(pacing_gain, bbr_pacing_gain, int, NULL, 0644);')
 # drop BTF kfunc registration: duplicates the builtin bbr registration
 s = re.sub(r'BTF_KFUNCS_START\(tcp_bbr_check_kfunc_ids\).*?tcp_bbr_kfunc_set = \{\n.*?\n\};\n',
            '', s, flags=re.S)
@@ -289,16 +303,19 @@ sysctl -w net.ipv4.tcp_congestion_control=bbrx >/dev/null 2>&1
 IF=\$(ip -o -4 route show default 2>/dev/null | head -1 | awk '{for(i=1;i<NF;i++) if(\$i=="dev"){print \$(i+1); exit}}')
 [ -n "\$IF" ] || IF=eth0
 tc qdisc replace dev \$IF root fq limit 40960 flow_limit 8192 buckets 1024 quantum $quantum initial_quantum $quantum
+[ -f /var/lib/bbrx/maxrate ] && tc qdisc change dev \$IF root fq maxrate \$(cat /var/lib/bbrx/maxrate)mbit
 # route tune with safety: keep original flags (onlink only if it was there),
 # verify reachability after change, roll back to original on failure
 tune_route() {
-    local fam=\$1 probe=\$2 orig gw onlink=""
+    local fam=\$1 probe=\$2 orig gw dev onlink=""
     orig=\$(ip \$fam route show default 2>/dev/null | head -1)
     [ -n "\$orig" ] || return 0
     gw=\$(echo "\$orig" | awk '{for(i=1;i<NF;i++) if(\$i=="via"){print \$(i+1); exit}}')
-    [ -n "\$gw" ] || return 0
+    dev=\$(echo "\$orig" | awk '{for(i=1;i<NF;i++) if(\$i=="dev"){print \$(i+1); exit}}')
+    [ -n "\$gw" ] && [ -n "\$dev" ] || return 0
+    case "\$dev" in wg*|tun*|tap*|warp*) return 0;; esac  # never tune tunnel defaults
     case "\$orig" in *onlink*) onlink="onlink";; esac
-    if ip \$fam route change default via \$gw dev \$IF \$onlink initcwnd 32 initrwnd 32 rto_min 300ms quickack 1 2>/dev/null; then
+    if ip \$fam route change default via \$gw dev \$dev \$onlink initcwnd 32 initrwnd 32 rto_min 300ms quickack 1 2>/dev/null; then
         if ! ip \$fam route get \$probe >/dev/null 2>&1; then
             ip \$fam route replace \$orig 2>/dev/null
             logger -t bbrx-tune "route change broke \$fam reachability, rolled back"
@@ -361,10 +378,20 @@ EOS
     log "installed: kernel $kver + bbrx module (loss_thresh ${LOSS_THRESH_PCT}%)"
     slim_cleanup "$kver"
     if [ "$(uname -r)" = "$kver" ]; then
-        modprobe tcp_bbrx 2>/dev/null
-        sysctl -w net.ipv4.tcp_congestion_control=bbrx
-        "$TUNE_SCRIPT"
-        log "already on target kernel, bbrx active now"
+        sysctl -p "$SYSCTL_FILE" >/dev/null 2>&1
+        if [ -d /sys/module/tcp_bbrx ] && [ ! -e /sys/module/tcp_bbrx/parameters/loss_thresh ]; then
+            sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1
+            rmmod tcp_bbrx 2>/dev/null
+        fi
+        if [ -d /sys/module/tcp_bbrx ] && [ ! -e /sys/module/tcp_bbrx/parameters/loss_thresh ]; then
+            sysctl -w net.ipv4.tcp_congestion_control=bbrx >/dev/null 2>&1
+            log "new module installed but old module still loaded (connections in use): reboot to activate runtime parameters"
+        else
+            modprobe tcp_bbrx 2>/dev/null
+            sysctl -w net.ipv4.tcp_congestion_control=bbrx
+            "$TUNE_SCRIPT"
+            log "already on target kernel, bbrx active now"
+        fi
     elif [ $reboot = 1 ] && [ $grub_ok = 0 ]; then
         die "GRUB default not validated, refusing to reboot. Check boot menu manually, then reboot."
     elif [ $reboot = 1 ]; then
@@ -387,7 +414,7 @@ cmd_uninstall() {
         [ -e "$d" ] && rm -f "$d" && depmod -a "$(echo "$d" | cut -d/ -f4)"
     done
     systemctl disable muse-bbr-tune >/dev/null 2>&1
-    rm -f /etc/systemd/system/muse-bbr-tune.service "$TUNE_SCRIPT" "$SYSCTL_FILE" /usr/local/bin/bbrx /etc/kernel/postinst.d/bbrx
+    rm -f /etc/systemd/system/muse-bbr-tune.service "$TUNE_SCRIPT" "$SYSCTL_FILE" /usr/local/bin/bbrx /etc/kernel/postinst.d/bbrx /etc/modprobe.d/tcp_bbrx.conf "$STATE_DIR/maxrate"
     systemctl daemon-reload 2>/dev/null
 
     local stock; stock=$(stock_kernel)
@@ -467,8 +494,11 @@ slim_cleanup() {  # <keep_kver> : apt cache, journal cap, old xanmod, toolchain
 cmd_slim() {
     need_root
     local keep; keep=$(cat "$STATE_DIR/kernel" 2>/dev/null || uname -r)
-    # explicit slim: also drop toolchain left by pre-v1.11 installs
-    mkdir -p "$STATE_DIR"; touch "$STATE_DIR/toolchain_installed_by_bbrx"
+    # toolchain: only remove ours automatically; a pre-existing one needs a yes
+    if [ ! -f "$STATE_DIR/toolchain_installed_by_bbrx" ] && command -v clang >/dev/null; then
+        local a; read -rp "检测到 clang/llvm 工具链 (可能是你原有的), 一并删除? [y/N] " a
+        [ "$a" = y ] && { mkdir -p "$STATE_DIR"; touch "$STATE_DIR/toolchain_installed_by_bbrx"; }
+    fi
     slim_cleanup "$keep"
 }
 
@@ -486,6 +516,12 @@ cmd_thresh() {
     [ "$pct" -ge 2 ] && [ "$pct" -le 90 ] || die "范围 2-90"
     local kver; kver=$(uname -r)
     case "$kver" in *xanmod*) ;; *) die "当前不是 XanMod 内核, 先安装再改阈值";; esac
+    if [ -w /sys/module/tcp_bbrx/parameters/loss_thresh ]; then
+        echo $((pct * 256 / 100)) > /sys/module/tcp_bbrx/parameters/loss_thresh
+        mkdir -p "$STATE_DIR"; echo "$pct" > "$STATE_DIR/loss_thresh"
+        log "done: loss_thresh=${pct}% active now (runtime, no rebuild), persists across reboot"
+        return
+    fi
     [ -d "/lib/modules/$kver/build" ] || die "headers missing for $kver"
     ensure_kernel_hook
     ensure_toolchain
@@ -494,6 +530,7 @@ cmd_thresh() {
     # reload module live: switch away, unload, load new, switch back
     sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null
     rmmod tcp_bbrx 2>/dev/null
+    [ -d /sys/module/tcp_bbrx ] && die "旧模块仍被连接占用, 新模块已编译好, 重启后生效"
     modprobe tcp_bbrx || die "modprobe failed"
     sysctl -w net.ipv4.tcp_congestion_control=bbrx >/dev/null
     slim_cleanup "$kver"
@@ -520,6 +557,12 @@ cmd_kernel_hook() {
     [ -d "/lib/modules/$kver/build" ] || { log "hook: headers missing for $kver, skip"; return 0; }
     local pct=60; [ -f "$STATE_DIR/loss_thresh" ] && pct=$(cat "$STATE_DIR/loss_thresh")
     log "hook: rebuilding bbrx for new kernel $kver (loss_thresh=${pct}%)"
+    if ! command -v clang >/dev/null && [ -z "${BBRX_HOOK_DEFERRED:-}" ]; then
+        # apt/dpkg lock is held by the upgrade that called us: defer past it
+        if command -v systemd-run >/dev/null; then
+            systemd-run --on-active=90s --unit="bbrx-hook-$kver"                 /bin/bash -c "BBRX_HOOK_DEFERRED=1 /usr/local/sbin/bbrx.sh kernel-hook $kver >>/var/log/bbrx-hook.log 2>&1" >/dev/null 2>&1                 && { log "hook: toolchain missing under apt lock, deferred rebuild in 90s"; return 0; }
+        fi
+    fi
     ensure_toolchain || { log "hook: toolchain install failed, skip"; return 0; }
     build_bbrx_module "$kver" "$pct" || { log "hook: build failed for $kver"; return 0; }
     echo "$kver" > "$STATE_DIR/kernel"
@@ -549,9 +592,9 @@ cmd_update() {
     done
     rm -f "$tmp"
     [ -n "$bestver" ] || die "download failed (GitHub raw and jsdelivr both unreachable)"
-    if [ "$bestver" = "$BBRX_VERSION" ]; then
+    if [ "$(printf '%s\n%s\n' "$bestver" "$BBRX_VERSION" | sort -V | tail -1)" = "$BBRX_VERSION" ]; then
         rm -f "$tmp.best"
-        log "already latest: v$BBRX_VERSION (both channels agree)"
+        log "no newer version (local v$BBRX_VERSION, remote v$bestver)"
         return 0
     fi
     cp "$tmp.best" /usr/local/sbin/bbrx.sh && chmod +x /usr/local/sbin/bbrx.sh
@@ -559,6 +602,249 @@ cmd_update() {
     rm -f "$tmp.best"
     ensure_kernel_hook
     log "updated: v$BBRX_VERSION -> v$bestver"
+}
+
+# ---------- A/B tuning against mainland iperf3 nodes ----------
+cmd_tune() {
+    need_root
+    local t; t=$(mktemp)
+    cat > "$t" <<'BBRX_TUNE_EOF'
+#!/bin/bash
+# bbrx 调优: 画像 -> 丢包诊断 -> 初筛 -> 复测 -> 应用。流程参考 tcpfit
+#   tune          开始
+#   tune apply    应用上次的胜出参数
+set -u
+D=${D:-/var/lib/bbrx}; P=${P:-/sys/module/tcp_bbrx/parameters}; CCX=${CCX:-bbrx}
+CONF=${CONF:-/etc/modprobe.d/tcp_bbrx.conf}
+SERVERS=${SERVERS:-"114.230.93.99|5201-5220 116.169.118.91|5201-5220 59.56.22.40|5201-5220"}
+SECS=${SECS:-20}; USECS=${USECS:-10}
+die() { echo "错误: $*" >&2; exit 1; }
+u() { echo $(( ($1 * 256 + 50) / 100 )); }
+[ "$(id -u)" = 0 ] || die "需要 root"
+mkdir -p "$D"; modprobe tcp_bbrx 2>/dev/null
+[ -w "$P/pacing_gain" ] || die "模块没有运行时参数, 请重新安装并重启"
+
+set_params() {  # 阈值% beta% UP% DOWN% CRUISE% REFILL%
+    echo "$(u $1)" >"$P/loss_thresh" && echo "$(u $2)" >"$P/beta" &&
+    echo "$(u $3),$(u $4),$(u $5),$(u $6)" >"$P/pacing_gain" || die "写参数失败"
+}
+persist() { echo "options tcp_bbrx loss_thresh=$(u $1) beta=$(u $2) pacing_gain=$(u $3),$(u $4),$(u $5),$(u $6)" >"$CONF"; }
+apply_winner() {
+    [ -f "$D/winner" ] || die "还没有测试结果"
+    local name a; read -r name a <"$D/winner"
+    if [ "$name" = bbr ]; then echo "胜出的是原版 bbr, 请用菜单 6 切换 (不改参数)"; return; fi
+    set_params $a; persist $a; echo "已应用并保存: $name ($a)"
+}
+if [ "${1:-}" = apply ]; then apply_winner; exit; fi
+command -v iperf3 >/dev/null || apt-get install -y iperf3 >/dev/null || die "安装 iperf3 失败"
+
+iperf_json() {  # <ip> <时长> 其余参数; 节点忙就换端口
+    local ip=${1%%|*} range=${1#*|} t=$2 port j; shift 2
+    [ "$range" = "$ip" ] && range=5201
+    for port in $(seq "${range%-*}" "${range#*-}" | head -6); do
+        j=$(timeout $((t + 15)) iperf3 -c "$ip" -p "$port" -t "$t" -J --connect-timeout 4000 "$@" 2>/dev/null)
+        [ -n "$j" ] && ! grep -q '"error"' <<<"$j" && { echo "$j"; return 0; }
+    done
+    return 1
+}
+
+# ---------- 1. 画像 ----------
+BW=${BW:-}
+[ -n "$BW" ] || read -rp "VPS 带宽 Mbps [500]: " BW
+case "$BW" in ''|*[!0-9]*) BW=500;; esac
+set -- $SERVERS; GB=$(( BW * (2 * $# * SECS) / 8000 + 1 ))
+echo "最多消耗约 ${GB} GB 出向流量 (按跑满带宽估算), 测试期间代理连接也会受影响"
+[ -n "${YES:-}" ] || { read -rp "继续? [y/N] " a; [ "$a" = y ] || exit 0; }
+
+echo; echo "== 选节点 =="
+PICK=""; n=0
+for ip in $SERVERS; do
+    if iperf_json "$ip" 2 -b 1M >/dev/null; then echo "  可用 $ip"; PICK="$PICK $ip"; n=$((n+1)); else echo "  跳过 $ip"; fi
+done
+[ $n -gt 0 ] || die "没有可用节点"
+
+OT=$(cat "$P/loss_thresh"); OB=$(cat "$P/beta"); OG=$(cat "$P/pacing_gain")
+restore() { echo $OT >"$P/loss_thresh"; echo $OB >"$P/beta"; echo $OG >"$P/pacing_gain"; }
+trap restore EXIT; trap 'exit 130' INT TERM
+
+# ---------- 2. 全速实测 -> 算丢包率 -> 生成最优参数 -> 复测验证 ----------
+measure_one() {  # <server> -> "mbps loss_pct"
+    iperf_json "$1" "$SECS" | python3 -c '
+import json,sys
+e=json.load(sys.stdin)["end"]; r=e["sum_received"]; s=e["sum_sent"]
+assert r["bytes"]>0
+print("%.2f %.2f"%(r["bits_per_second"]/1e6, s.get("retransmits",0)*1448*100/max(s["bytes"],1)))' 2>/dev/null
+}
+echo; echo "== 全速实测 (当前参数, 每节点 ${SECS}s) =="
+BASE=""; LOSS_SUM=0; CNT=0
+for ip in $PICK; do
+    res=$(measure_one "$ip") || { echo "  ${ip%%|*} 失败"; continue; }
+    echo "  ${ip%%|*}: ${res% *} Mbps, 丢包率约 ${res#* }%"
+    BASE="$BASE $res"; LOSS_SUM=$(awk -v a="$LOSS_SUM" -v b="${res#* }" 'BEGIN{print a+b}'); CNT=$((CNT+1))
+done
+[ $CNT -gt 0 ] || die "没有有效数据"
+LOSS=$(awk -v s="$LOSS_SUM" -v n="$CNT" 'BEGIN{printf "%d", s/n+0.5}')
+echo "平均丢包率约 ${LOSS}%"
+# 参数生成 (测试机网格验证: half 补偿最稳, full 灌太猛反降速)
+#   阈值 = 丢包+12 (15~45), beta=0, 补偿增益 = 1 + 丢包/200 (half)
+T=$((LOSS + 12)); [ $T -lt 15 ] && T=15; [ $T -gt 45 ] && T=45
+G=$((100 + LOSS / 2)); [ $G -gt 125 ] && G=125
+UP=$((G * 5 / 4))
+PARAMS="$T 0 $UP 91 $G $G"
+echo "生成参数: 阈值=${T}% beta=0 补偿增益=${G}% (UP=${UP}%)"
+echo "tuned $PARAMS" >"$D/winner"
+set_params $PARAMS
+echo; echo "== 应用后复测 =="
+for ip in $PICK; do
+    res=$(measure_one "$ip") || { echo "  ${ip%%|*} 失败"; continue; }
+    echo "  ${ip%%|*}: ${res% *} Mbps, 丢包率约 ${res#* }%"
+done
+[ -n "${YES:-}" ] && { persist $PARAMS; trap - EXIT; echo "已应用并保存: $PARAMS"; exit 0; }
+read -rp "保存这组参数? [y/N] " a
+if [ "$a" = y ]; then persist $PARAMS; trap - EXIT; echo "已应用并保存: $PARAMS"; else restore; echo "已恢复原参数"; fi
+BBRX_TUNE_EOF
+    SERVERS="${SERVERS:-}" bash "$t" "$@"; local rc=$?
+    rm -f "$t"
+    return $rc
+}
+
+# ---------- pick iperf3 peers from iperf3serverlist.net ----------
+server_list() {  # <国家代码|all> -> "host|ports<TAB>国家 城市"
+    local j; j=$(curl -fsSL --max-time 15 "${LIST_URL:-https://export.iperf3serverlist.net/listed_iperf3_servers.json}" 2>/dev/null)
+    python3 -c '
+import json,re,sys
+want=sys.argv[1].upper()
+built=[(h,"5201-5220","CN",c) for h,c in (("116.169.118.91","Chengdu"),("59.56.22.40","Fuzhou"),("114.230.93.99","Nanjing"),("122.228.230.122","Ningbo"),("123.53.44.221","Zhengzhou"))]
+rows=[]
+try:
+    for x in json.load(sys.stdin):
+        raw=str(x.get("IP/HOST") or "")
+        m=re.search(r"-c\s+(\S+)",raw)
+        host=m.group(1) if m else raw.strip()
+        p=re.search(r"\d+(\s*-\s*\d+)?",str(x.get("PORT") or "")) or re.search(r"-p\s+(\d+(-\d+)?)",raw)
+        ports=(p.group(p.lastindex if p and "-p" in p.group(0) else 0) if p else "5201").replace(" ","")
+        if re.fullmatch(r"[A-Za-z0-9_.:-]+",host):
+            rows.append((host,ports,str(x.get("COUNTRY") or "")[:2].upper(),str(x.get("SITE") or "")))
+except Exception:
+    pass
+if not rows:
+    print("在线列表获取失败, 使用内置大陆节点",file=sys.stderr); rows=built; want="CN"
+for h,p,c,s in sorted(rows,key=lambda r:(r[2],r[3])):
+    if want in ("ALL",c): print(h+"|"+p+"\t"+c+" "+s)
+' "$1" <<<"$j"
+}
+
+probe_one() {  # "host|ports<TAB>地区": 真跑 1 秒 iperf3, 通了才输出 (附可用端口和 RTT)
+    local spec=${1%%$'\t'*} label=${1#*$'\t'} host range p rtt
+    host=${spec%%|*}; range=${spec#*|}
+    for p in $(seq "${range%-*}" "${range#*-}" | head -5); do
+        rtt=$(timeout 8 iperf3 -c "$host" -p "$p" -t 1 -J --connect-timeout 2500 2>/dev/null | python3 -c '
+import json,sys
+e=json.load(sys.stdin)["end"]
+assert e["sum_received"]["bytes"]>0
+r=e["streams"][0]["sender"].get("mean_rtt",0)
+print(round(r/1000) if r else "?")' 2>/dev/null) || continue
+        printf '%s|%s-%s\t%s\t%s\n' "$host" "$p" "${range#*-}" "$label" "$rtt"
+        return
+    done
+}
+
+probe_servers() {  # stdin: 节点列表 -> 只留可用的, 8 个并行
+    local d line i=0
+    d=$(mktemp -d)
+    while IFS= read -r line; do
+        i=$((i+1))
+        probe_one "$line" > "$d/$(printf '%04d' $i)" &
+        [ $((i % 8)) = 0 ] && wait
+    done
+    wait
+    cat "$d"/* 2>/dev/null
+    rm -rf "$d"
+}
+
+select_servers() {  # 结果写入 PICKED
+    local cc list i=0 nums n line host label rtt
+    PICKED=""
+    read -rp "国家代码 (回车=CN 大陆, HK/JP/SG..., all=全部): " cc
+    cc=${cc:-CN}
+    list=$(server_list "$cc")
+    [ -n "$list" ] || { log "该地区没有节点"; return 1; }
+    command -v iperf3 >/dev/null || apt-get install -y iperf3 >/dev/null || die "安装 iperf3 失败"
+    log "逐个实测 $(wc -l <<<"$list") 个节点, 只列出能跑通的 ..."
+    list=$(probe_servers <<<"$list")
+    # like tcpfit: also offer lowest-RTT servers in this machine's own region
+    local mycc; mycc=$(curl -fsSL --max-time 8 https://ipapi.co/country_code/ 2>/dev/null | tr -d ' \n')
+    if [ -n "$mycc" ] && [ "$(echo "$cc" | tr a-z A-Z)" != "$mycc" ] && [ "$cc" != all ]; then
+        local local_list
+        local_list=$(server_list "$mycc" | head -20)
+        if [ -n "$local_list" ]; then
+            log "本机地区 $mycc, 附加实测同地区节点 ..."
+            local_list=$(probe_servers <<<"$local_list" | sort -t$'\t' -k3 -n | head -3)
+            [ -n "$local_list" ] && list="$list
+$local_list"
+        fi
+    fi
+    [ -n "$list" ] || { log "没有可用节点 (忙或不通), 稍后再试或换地区"; return 1; }
+    while IFS=$'\t' read -r host label rtt; do
+        i=$((i+1)); printf '  %3d) %-36s %-18s RTT %sms\n' "$i" "${host%%|*}" "$label" "$rtt"
+    done <<<"$list"
+    read -rp "输入序号, 空格分隔 (建议 2-3 个, 回车取消): " nums
+    for n in $nums; do
+        case "$n" in *[!0-9]*) continue;; esac
+        line=$(sed -n "$((10#$n))p" <<<"$list")
+        [ -n "$line" ] && PICKED="$PICKED ${line%%$'\t'*}"
+    done
+    PICKED=${PICKED# }
+    [ -n "$PICKED" ] || { log "cancelled"; return 1; }
+    case "${cc:-CN}" in CN|cn) ;; *) log "注意: 非大陆节点反映不了去大陆的丢包, 结果仅供参考";; esac
+}
+
+# ---------- policer sweep + rollback (idea from tcpfit) ----------
+cmd_sweep() {
+    need_root
+    select_servers || return
+    command -v iperf3 >/dev/null || apt-get install -y iperf3 >/dev/null || die "安装 iperf3 失败"
+    local bw s=${PICKED%% *} host port pct rate out IF
+    host=${s%%|*}; port=${s#*|}
+    read -rp "VPS 带宽 Mbps [500]: " bw
+    case "$bw" in ''|*[!0-9]*) bw=500;; esac
+    echo "最多约消耗 $((bw * 6 * 15 / 8000 + 1)) GB 流量"
+    IF=$(detect_iface); IF=${IF:-eth0}
+    tc qdisc replace dev "$IF" root fq || die "无法设置 fq"
+    printf '%-12s %-14s %s\n' "限速Mbps" "实测Mbps" "重传/MB"
+    for pct in 20 35 50 65 80 100; do
+        rate=$((bw * pct / 100)); out=""
+        local p
+        for p in $(seq "${port%-*}" "${port#*-}" | head -6); do
+            out=$(timeout 30 iperf3 -c "$host" -p "$p" -t 15 --fq-rate "${rate}M" -J --connect-timeout 4000 2>/dev/null | python3 -c '
+import json,sys
+e=json.load(sys.stdin)["end"]; s=e["sum_sent"]
+print("%-14.1f %.1f"%(e["sum_received"]["bits_per_second"]/1e6, s.get("retransmits",0)/(s["bytes"]/1e6)))' 2>/dev/null) && break
+        done
+        printf '%-12s %s\n' "$rate" "${out:-失败}"
+    done
+    echo "找拐点: 实测速度不再增加、或重传突然变多之前的那一档"
+    read -rp "单连接限速 Mbps (回车=不限速): " rate
+    case "$rate" in ''|*[!0-9]*) rm -f "$STATE_DIR/maxrate"; tc qdisc replace dev "$IF" root fq; return;; esac
+    mkdir -p "$STATE_DIR"; echo "$rate" > "$STATE_DIR/maxrate"
+    [ -x "$TUNE_SCRIPT" ] && "$TUNE_SCRIPT"
+    tc qdisc change dev "$IF" root fq maxrate "${rate}mbit" && log "已限速: 单连接 ${rate}Mbps"
+}
+
+cmd_rollback() {  # 撤销调优: 参数回编译默认值, 去掉限速
+    need_root
+    rm -f /etc/modprobe.d/tcp_bbrx.conf "$STATE_DIR/maxrate" "$STATE_DIR/winner"
+    local P=/sys/module/tcp_bbrx/parameters t IF
+    if [ -w $P/pacing_gain ]; then
+        t=$(cat "$STATE_DIR/loss_thresh" 2>/dev/null || echo 60)
+        echo $((t * 256 / 100)) > $P/loss_thresh
+        echo 76 > $P/beta
+        echo 320,232,256,256 > $P/pacing_gain
+    fi
+    [ -x "$TUNE_SCRIPT" ] && "$TUNE_SCRIPT"
+    IF=$(detect_iface)
+    tc qdisc change dev "${IF:-eth0}" root fq maxrate 100gbit 2>/dev/null
+    log "已回滚: 默认参数, 不限速"
 }
 
 # ---------- interactive panel ----------
@@ -569,43 +855,46 @@ cmd_panel() {
         local cc mod
         cc=$(sysctl -n net.ipv4.tcp_congestion_control)
         lsmod | grep -q tcp_bbrx && mod="${G}已加载${N}" || mod="${R}未加载${N}"
-        echo -e "${C}╔══════════════════════════════════════════════╗${N}"
-        echo -e "${C}║${N}  ${B}bbrx 面板 v$BBRX_VERSION${N}  XanMod LTS BBRv3 硬冲版          ${C}║${N}"
-        echo -e "${C}╠══════════════════════════════════════════════╣${N}"
-        printf "${C}║${N}  内核: %-38s ${C}║${N}\n" "$(uname -r)"
-        printf "${C}║${N}  算法: %-10s 模块: " "$cc"; echo -e "$mod                    ${C}║${N}"
-        printf "${C}║${N}  机器: cpu=%-6s quantum=%-6s buf=%sMB      ${C}║${N}\n" \
-            "$(detect_cpu_level)" "$(detect_quantum)" "$(detect_buf_mb)"
+        echo -e "${C}========================================${N}"
+        echo -e "  ${B}bbrx 面板 v$BBRX_VERSION${N}  XanMod LTS BBRv3 硬冲版"
+        echo -e "${C}----------------------------------------${N}"
+        echo "  内核: $(uname -r)"
+        echo -e "  算法: $cc  模块: $mod"
+        echo "  机器: cpu=$(detect_cpu_level) quantum=$(detect_quantum) buf=$(detect_buf_mb)MB"
         local thresh_cur="未知"; [ -f "$STATE_DIR/loss_thresh" ] && thresh_cur="$(cat "$STATE_DIR/loss_thresh")%"
-        printf "${C}║${N}  丢包阈值: %-34s ${C}║${N}\n" "$thresh_cur"
-        printf "${C}║${N}  原版内核: %-34s ${C}║${N}\n" "$(stock_kernel || echo 无)"
-        echo -e "${C}╠══════════════════════════════════════════════╣${N}"
-        echo -e "${C}║${N}  ${G}1${N}) 安装/更新 LTS 内核 + 编译 bbrx          ${C}║${N}"
-        echo -e "${C}║${N}  ${G}2${N}) 安装并立即重启生效                      ${C}║${N}"
-        echo -e "${C}║${N}  ${Y}3${N}) 卸载 bbrx + 切回原版内核                ${C}║${N}"
-        echo -e "${C}║${N}  ${Y}4${N}) 卸载并立即重启                          ${C}║${N}"
-        echo -e "${C}║${N}  ${G}5${N}) 刷新状态                                ${C}║${N}"
-        echo -e "${C}║${N}  ${G}6${N}) 切换算法 bbr <-> bbrx (临时)            ${C}║${N}"
-        echo -e "${C}║${N}  ${G}7${N}) 更新脚本到 GitHub 最新版                ${C}║${N}"
-        echo -e "${C}║${N}  ${G}8${N}) 修改丢包阈值 (手动填数字)               ${C}║${N}"
-        echo -e "${C}║${N}  ${G}9${N}) 瘦身清理 (缓存/日志/旧内核/工具链)     ${C}║${N}"
-        echo -e "${C}║${N}  ${R}0${N}) 退出                                    ${C}║${N}"
-        echo -e "${C}╚══════════════════════════════════════════════╝${N}"
+        echo "  丢包阈值: $thresh_cur"
+        echo "  原版内核: $(stock_kernel || echo 无)"
+        echo -e "${C}----------------------------------------${N}"
+        echo -e "  ${G}1${N}) 一键调优 (实测丢包+生成最优参数)"
+        echo -e "  ${G}2${N}) 安装/更新 LTS 内核 + bbrx"
+        echo -e "  ${G}3${N}) 修改丢包阈值 (即时生效)"
+        echo -e "  ${G}4${N}) 瘦身清理"
+        echo -e "  ${G}5${N}) 更新脚本"
+        echo -e "  ${Y}6${N}) 回滚调优参数"
+        echo -e "  ${Y}7${N}) 卸载 bbrx 切回原版"
+        echo -e "  ${R}0${N}) 退出"
+        echo -e "${C}========================================${N}"
         local choice
-        read -rp "请选择 [0-9]: " choice || break
+        read -rp "请选择 [0-7]: " choice || break
         case "$choice" in
-            1) cmd_install; read -rp "回车继续..." _ ;;
-            2) read -rp "确认安装并重启? [y/N] " a; [ "$a" = y ] && cmd_install --reboot ;;
-            3) read -rp "确认卸载? [y/N] " a; [ "$a" = y ] && cmd_uninstall; read -rp "回车继续..." _ ;;
-            4) read -rp "确认卸载并重启? [y/N] " a; [ "$a" = y ] && cmd_uninstall --reboot ;;
-            5) ;;
-            6) need_root
-               if [ "$cc" = bbrx ]; then sysctl -w net.ipv4.tcp_congestion_control=bbr
-               else modprobe tcp_bbrx 2>/dev/null; sysctl -w net.ipv4.tcp_congestion_control=bbrx; fi
+            1) if [ ! -w /sys/module/tcp_bbrx/parameters/loss_thresh ]; then
+                   log "bbrx 未就绪, 先安装/更新"; cmd_install
+                   [ -w /sys/module/tcp_bbrx/parameters/loss_thresh ] || log "需要重启后重新打开面板选 1 一键调优"
+               fi
+               [ -w /sys/module/tcp_bbrx/parameters/loss_thresh ] && select_servers && SERVERS="$PICKED" cmd_tune
                read -rp "回车继续..." _ ;;
-            8) cmd_thresh; read -rp "回车继续..." _ ;;
-            9) cmd_slim; read -rp "回车继续..." _ ;;
-            7) cmd_update; log "reloading panel"; exec /usr/local/sbin/bbrx.sh panel ;;
+            2) cmd_install
+               if [ "$(uname -r)" != "$(cat $STATE_DIR/kernel 2>/dev/null)" ]; then
+                   read -rp "立即重启生效? [y/N] " a; [ "$a" = y ] && reboot
+               fi
+               read -rp "回车继续..." _ ;;
+            3) cmd_thresh; read -rp "回车继续..." _ ;;
+            4) cmd_slim; read -rp "回车继续..." _ ;;
+            5) cmd_update; log "reloading panel"; exec /usr/local/sbin/bbrx.sh panel ;;
+            6) cmd_rollback; read -rp "回车继续..." _ ;;
+            7) read -rp "确认卸载? [y/N] " a
+               if [ "$a" = y ]; then cmd_uninstall; read -rp "立即重启? [y/N] " a; [ "$a" = y ] && reboot; fi
+               read -rp "回车继续..." _ ;;
             0) break ;;
             *) echo "无效选择"; sleep 1 ;;
         esac
@@ -620,6 +909,7 @@ case "${1:-panel}" in
     update)    cmd_update ;;
     thresh)    shift; cmd_thresh "${1:-}" ;;
     slim)      cmd_slim ;;
+    tune)      shift; cmd_tune "$@" ;;
     kernel-hook) shift; cmd_kernel_hook "${1:-}" ;;
-    *) echo "usage: $0 [panel] | install [--reboot] | uninstall [--reboot] | status | update | thresh [2-90] | slim"; exit 1 ;;
+    *) echo "usage: $0 [panel] | install [--reboot] | uninstall [--reboot] | status | update | thresh [2-90] | slim | tune [apply]"; exit 1 ;;
 esac
