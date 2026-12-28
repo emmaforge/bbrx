@@ -6,7 +6,7 @@
 #   sudo ./bbrx.sh uninstall [--reboot]  remove bbrx, back to stock kernel
 #   ./bbrx.sh status                     show current state
 set -u
-BBRX_VERSION="1.12"
+BBRX_VERSION="1.13"
 
 STATE_DIR=/var/lib/bbrx
 # env > saved state > default 60 (reinstall must not clobber a set threshold)
@@ -628,7 +628,7 @@ set_params() {  # 阈值% beta% UP% DOWN% CRUISE% REFILL%
     echo "$(u $1)" >"$P/loss_thresh" && echo "$(u $2)" >"$P/beta" &&
     echo "$(u $3),$(u $4),$(u $5),$(u $6)" >"$P/pacing_gain" || die "写参数失败"
 }
-persist() { echo "options tcp_bbrx loss_thresh=$(u $1) beta=$(u $2) pacing_gain=$(u $3),$(u $4),$(u $5),$(u $6)" >"$CONF"; }
+persist() { echo "options tcp_bbrx loss_thresh=$(u $1) beta=$(u $2) pacing_gain=$(u $3),$(u $4),$(u $5),$(u $6)" >"$CONF"; echo "$1" >"$D/loss_thresh"; }
 apply_winner() {
     [ -f "$D/winner" ] || die "还没有测试结果"
     local name a; read -r name a <"$D/winner"
@@ -861,7 +861,10 @@ cmd_panel() {
         echo "  内核: $(uname -r)"
         echo -e "  算法: $cc  模块: $mod"
         echo "  机器: cpu=$(detect_cpu_level) quantum=$(detect_quantum) buf=$(detect_buf_mb)MB"
-        local thresh_cur="未知"; [ -f "$STATE_DIR/loss_thresh" ] && thresh_cur="$(cat "$STATE_DIR/loss_thresh")%"
+        local thresh_cur="未知"
+        if [ -r /sys/module/tcp_bbrx/parameters/loss_thresh ]; then
+            thresh_cur="$(( ($(cat /sys/module/tcp_bbrx/parameters/loss_thresh) * 100 + 128) / 256 ))%"
+        elif [ -f "$STATE_DIR/loss_thresh" ]; then thresh_cur="$(cat "$STATE_DIR/loss_thresh")%"; fi
         echo "  丢包阈值: $thresh_cur"
         echo "  原版内核: $(stock_kernel || echo 无)"
         echo -e "${C}----------------------------------------${N}"
